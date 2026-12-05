@@ -640,18 +640,21 @@ export const updateExpenseWithSplits = async (
  */
 export const deleteExpense = async (
   expenseId: string,
-  groupId: string
+  _groupId?: string
 ): Promise<{ error: string | null }> => {
   try {
     if (!expenseId) {
       throw new Error("Expense ID is required.");
     }
 
-    // 1. Check if group has confirmed settlements
-    const { hasConfirmed, error: sError } = await hasConfirmedSettlements(groupId);
-    if (sError) throw new Error(sError);
-    if (hasConfirmed) {
-      throw new Error("This expense cannot be deleted because settlements have already been recorded and confirmed in this group.");
+    // 1. Clear notification references so foreign key constraints don't block deletion
+    const { error: notifError } = await supabase
+      .from("notifications")
+      .update({ related_expense_id: null })
+      .eq("related_expense_id", expenseId);
+
+    if (notifError) {
+      console.warn("Could not clear notification expense references:", notifError.message);
     }
 
     // 2. Delete splits first (defense-in-depth for missing cascade constraints)
@@ -662,13 +665,17 @@ export const deleteExpense = async (
 
     if (splitsError) throw splitsError;
 
-    // 3. Delete parent expense
-    const { error } = await supabase
+    // 3. Delete parent expense and verify a row was actually removed
+    const { data: deletedRows, error } = await supabase
       .from("expenses")
       .delete()
-      .eq("id", expenseId);
+      .eq("id", expenseId)
+      .select("id");
 
     if (error) throw error;
+    if (!deletedRows || deletedRows.length === 0) {
+      throw new Error("Expense could not be deleted. You may not have permission.");
+    }
 
     return { error: null };
   } catch (error: any) {

@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -18,7 +19,7 @@ import { getExpenseDetails, type ExpenseWithPayer } from "../src/services/expens
 import { getGroupDetails, type GroupDetails } from "../src/services/groupService";
 import { supabase } from "../src/lib/supabase";
 import { formatCurrency } from "../src/utils/format";
-import { deleteExpense, hasConfirmedSettlements } from "../src/services/splitService";
+import { deleteExpense } from "../src/services/splitService";
 import { useTheme } from "../src/hooks/useTheme";
 import { ColorTheme } from "../src/constants/theme";
 
@@ -85,45 +86,51 @@ export default function ExpenseDetailsScreen() {
     loadExpenseData();
   }, [expenseId, groupId]);
 
-  const handleDelete = async () => {
+  const showMessage = (title: string, message: string) => {
+    if (Platform.OS === "web") {
+      window.alert(`${title}\n\n${message}`);
+      return;
+    }
+    Alert.alert(title, message);
+  };
+
+  const performDelete = async () => {
+    if (!expenseId || !groupId) return;
+    setIsDeleting(true);
+    const { error } = await deleteExpense(expenseId, groupId);
+    setIsDeleting(false);
+
+    if (error) {
+      showMessage("Failed to delete expense", error);
+    } else {
+      showMessage("Success", "Expense deleted successfully!");
+      router.back();
+    }
+  };
+
+  const handleDelete = () => {
     if (!expenseId || !groupId) return;
 
-    // 1. Check settlements guard first
-    const { hasConfirmed, error: sError } = await hasConfirmedSettlements(groupId);
-    if (sError) {
-      Alert.alert("Error", sError);
-      return;
-    }
-    if (hasConfirmed) {
-      Alert.alert(
-        "Action Blocked",
-        "This expense cannot be deleted because settlements have already been recorded and confirmed in this group."
-      );
+    const confirmMessage =
+      "Are you sure you want to delete this expense? This will recalculate everyone's balances.";
+
+    if (Platform.OS === "web") {
+      if (window.confirm(confirmMessage)) {
+        void performDelete();
+      }
       return;
     }
 
-    Alert.alert(
-      "Delete Expense",
-      "Are you sure you want to delete this expense? This will recalculate everyone's balances.",
-      [
-        { text: "Cancel", style: "cancel" },
-        {
-          text: "Delete",
-          style: "destructive",
-          onPress: async () => {
-            setIsDeleting(true);
-            const { error } = await deleteExpense(expenseId, groupId);
-            setIsDeleting(false);
-            if (error) {
-              Alert.alert("Failed to delete expense", error);
-            } else {
-              Alert.alert("Success", "Expense deleted successfully!");
-              router.back();
-            }
-          }
+    Alert.alert("Delete Expense", confirmMessage, [
+      { text: "Cancel", style: "cancel" },
+      {
+        text: "Delete",
+        style: "destructive",
+        onPress: () => {
+          void performDelete();
         }
-      ]
-    );
+      }
+    ]);
   };
 
   if (loading) {
@@ -225,7 +232,7 @@ export default function ExpenseDetailsScreen() {
             <CustomButton
               disabled={isDeleting}
               onPress={handleDelete}
-              style={[styles.actionButton, styles.deleteButton]}
+              style={styles.actionButton}
               title={isDeleting ? "Deleting..." : "Delete Expense"}
               variant="danger"
             />
@@ -411,9 +418,5 @@ const getStyles = (theme: ColorTheme) => StyleSheet.create({
   },
   actionButton: {
     flex: 1
-  },
-  deleteButton: {
-    backgroundColor: theme.dangerSoft,
-    borderColor: theme.dangerSoft
   }
 });
