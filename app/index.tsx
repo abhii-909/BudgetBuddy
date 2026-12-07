@@ -1,15 +1,27 @@
 import { Redirect, router } from "expo-router";
+import { useState } from "react";
 import { ActivityIndicator, Image, StyleSheet, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { CustomButton } from "../components/CustomButton";
+import { OfflineBanner, OfflineStateCard } from "../components/OfflineNotice";
 import { useAuth } from "../src/hooks/useAuth";
 import { useTheme } from "../src/hooks/useTheme";
 import { ColorTheme } from "../src/constants/theme";
 
 export default function WelcomeScreen() {
-  const { session, loading, isPasswordRecovery } = useAuth();
+  const {
+    session,
+    user,
+    loading,
+    isPasswordRecovery,
+    isSessionExpiredOffline,
+    isOffline,
+    retryAuth,
+    logout
+  } = useAuth();
   const { theme } = useTheme();
   const styles = getStyles(theme);
+  const [retrying, setRetrying] = useState(false);
 
   const openLogin = () => {
     router.push("/login");
@@ -17,6 +29,12 @@ export default function WelcomeScreen() {
 
   const openSignup = () => {
     router.push("/signup");
+  };
+
+  const handleRetryConnection = async () => {
+    setRetrying(true);
+    await retryAuth();
+    setRetrying(false);
   };
 
   if (loading) {
@@ -29,6 +47,26 @@ export default function WelcomeScreen() {
     );
   }
 
+  if (isSessionExpiredOffline) {
+    return (
+      <OfflineStateCard
+        accountHint={user?.email ? `Signed in as ${user.email}` : null}
+        fullScreen
+        message="You are offline and your saved session needs to be refreshed. Reconnect to the internet and tap Retry, or sign in again."
+        onRetry={handleRetryConnection}
+        onSecondaryPress={openLogin}
+        onTertiaryPress={() => {
+          void logout();
+        }}
+        retrying={retrying}
+        retryLabel="Retry Connection"
+        secondaryLabel="Sign In Again"
+        tertiaryLabel="Log Out"
+        title="Offline — Session Expired"
+      />
+    );
+  }
+
   if (session && !isPasswordRecovery) {
     return <Redirect href="/(tabs)/dashboard" />;
   }
@@ -36,6 +74,13 @@ export default function WelcomeScreen() {
   return (
     <SafeAreaView style={styles.safeArea}>
       <View style={styles.container}>
+        {isOffline ? (
+          <OfflineBanner
+            message="You're offline. Connect to log in or create an account."
+            onRetry={handleRetryConnection}
+            retrying={retrying}
+          />
+        ) : null}
         <View style={styles.hero}>
           <View style={styles.logo}>
             <Image source={require("../assets/icon.png")} style={styles.logoImage} />

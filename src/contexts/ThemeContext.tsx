@@ -7,6 +7,7 @@ interface ThemeContextValue {
   themeMode: ThemeMode;
   theme: ColorTheme;
   isDark: boolean;
+  themeLoaded: boolean;
   setThemeMode: (mode: ThemeMode) => Promise<void>;
 }
 
@@ -20,19 +21,33 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [themeLoaded, setThemeLoaded] = useState(false);
 
   useEffect(() => {
+    let isMounted = true;
+    const start = Date.now();
+
     const loadStoredTheme = async () => {
       try {
         const storedMode = await AsyncStorage.getItem(THEME_STORAGE_KEY);
+        if (!isMounted) return;
         if (storedMode === "light" || storedMode === "dark" || storedMode === "system") {
           setThemeModeState(storedMode);
         }
       } catch (error) {
         console.error("Failed to load theme mode:", error);
       } finally {
-        setThemeLoaded(true);
+        if (isMounted) {
+          setThemeLoaded(true);
+          if (__DEV__) {
+            console.log(`[BudgetBuddy] Theme restoration took: ${Date.now() - start}ms`);
+          }
+        }
       }
     };
+
     loadStoredTheme();
+
+    return () => {
+      isMounted = false;
+    };
   }, []);
 
   const setThemeMode = useCallback(async (mode: ThemeMode) => {
@@ -48,13 +63,9 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const theme = activeMode === "dark" ? darkThemeColors : lightThemeColors;
   const isDark = activeMode === "dark";
   const contextValue = useMemo(
-    () => ({ themeMode, theme, isDark, setThemeMode }),
-    [themeMode, theme, isDark, setThemeMode]
+    () => ({ themeMode, theme, isDark, themeLoaded, setThemeMode }),
+    [themeMode, theme, isDark, themeLoaded, setThemeMode]
   );
-
-  if (!themeLoaded) {
-    return null;
-  }
 
   return (
     <ThemeContext.Provider value={contextValue}>

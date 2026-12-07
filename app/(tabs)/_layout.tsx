@@ -1,7 +1,9 @@
 import { Ionicons } from "@expo/vector-icons";
-import { Redirect, Tabs } from "expo-router";
+import { Redirect, router, Tabs } from "expo-router";
+import { useState } from "react";
 import { ActivityIndicator, StyleSheet, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { OfflineStateCard } from "../../components/OfflineNotice";
 import { useAuth } from "../../src/hooks/useAuth";
 import { useTheme } from "../../src/hooks/useTheme";
 
@@ -14,15 +16,42 @@ function tabIcon(name: TabIconName) {
 }
 
 export default function TabsLayout() {
-  const { loading, session } = useAuth();
+  const { loading, session, user, isSessionExpiredOffline, retryAuth, logout } = useAuth();
   const { theme, isDark } = useTheme();
   const insets = useSafeAreaInsets();
+  const [retrying, setRetrying] = useState(false);
+
+  const handleRetry = async () => {
+    setRetrying(true);
+    await retryAuth();
+    setRetrying(false);
+  };
 
   if (loading) {
     return (
       <View style={[styles.loadingContainer, { backgroundColor: theme.background }]}>
         <ActivityIndicator color={theme.primary} size="large" />
       </View>
+    );
+  }
+
+  if (isSessionExpiredOffline) {
+    return (
+      <OfflineStateCard
+        accountHint={user?.email ? `Signed in as ${user.email}` : null}
+        fullScreen
+        message="You are offline and your saved session expired. Connect to the internet and tap Retry to refresh your session."
+        onRetry={handleRetry}
+        onSecondaryPress={() => router.replace("/login")}
+        onTertiaryPress={() => {
+          void logout();
+        }}
+        retrying={retrying}
+        retryLabel="Retry Connection"
+        secondaryLabel="Sign In Again"
+        tertiaryLabel="Log Out"
+        title="Offline — Session Expired"
+      />
     );
   }
 

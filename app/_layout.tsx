@@ -1,5 +1,5 @@
 import * as SplashScreen from "expo-splash-screen";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { Stack } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { AuthProvider } from "../src/contexts/AuthContext";
@@ -10,15 +10,39 @@ import { useTheme } from "../src/hooks/useTheme";
 // Keep splash screen visible while app initializes
 SplashScreen.preventAutoHideAsync().catch(() => {});
 
+const SPLASH_FALLBACK_TIMEOUT_MS = 8000;
+
 function AppStack() {
-  const { theme, isDark } = useTheme();
-  const { loading } = useAuth();
+  const { theme, isDark, themeLoaded } = useTheme();
+  const { loading: authLoading } = useAuth();
+  const splashHiddenRef = useRef(false);
+
+  const hideSplash = (reason: string) => {
+    if (splashHiddenRef.current) return;
+    splashHiddenRef.current = true;
+    if (__DEV__) {
+      const elapsed =
+        typeof global !== "undefined" && (global as any).startupStartTime
+          ? `${Date.now() - (global as any).startupStartTime}ms`
+          : "n/a";
+      console.log(`[BudgetBuddy] SplashScreen hidden (${reason}) at ${elapsed}`);
+    }
+    SplashScreen.hideAsync().catch(() => {});
+  };
 
   useEffect(() => {
-    if (!loading) {
-      SplashScreen.hideAsync().catch(() => {});
+    if (!authLoading && themeLoaded) {
+      hideSplash("auth+theme ready");
     }
-  }, [loading]);
+  }, [authLoading, themeLoaded]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      hideSplash("fallback timeout");
+    }, SPLASH_FALLBACK_TIMEOUT_MS);
+
+    return () => clearTimeout(timer);
+  }, []);
 
   return (
     <>

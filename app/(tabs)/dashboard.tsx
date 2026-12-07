@@ -1,6 +1,6 @@
 import { Ionicons } from "@expo/vector-icons";
 import { router, useFocusEffect } from "expo-router";
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Pressable,
@@ -13,7 +13,9 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import { Header } from "../../components/Header";
 import { EmptyState } from "../../components/EmptyState";
+import { OfflineBanner, OfflineStateCard } from "../../components/OfflineNotice";
 import { useAuth } from "../../src/hooks/useAuth";
+import { isNetworkError } from "../../src/lib/supabase";
 import {
   getDashboardData,
   type ActivityItem,
@@ -268,51 +270,112 @@ function ActivityRow({ item }: { item: ActivityItem }) {
 // ─── Main Screen ──────────────────────────────────────────────────────────────
 
 export default function DashboardScreen() {
-  const { user, profile } = useAuth();
+  const { user, profile, isOffline, isSessionVerified, retryAuth, markOffline } = useAuth();
   const { theme, isDark } = useTheme();
   const allStyles = getStyles(theme);
   const { styles, skeletonStyles } = allStyles;
   const [data, setData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [firstName, setFirstName] = useState("there");
+  const [retrying, setRetrying] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
+  const [errorState, setErrorState] = useState<{ message: string; isOffline: boolean } | null>(null);
 
-  const loadDashboard = async (isRefreshing = false) => {
-    if (!user) return;
+  const isMountedRef = useRef(true);
+  const latestRequestIdRef = useRef(0);
+  const wasOfflineRef = useRef(isOffline);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const firstName =
+    (profile?.full_name || user?.user_metadata?.full_name)?.trim().split(" ")[0] || "there";
+
+  const userId = user?.id;
+
+  const loadDashboard = useCallback(async (isRefreshing = false) => {
+    if (!userId) return;
+
+    const requestId = ++latestRequestIdRef.current;
     if (isRefreshing) setRefreshing(true);
     else setLoading(true);
 
-    // Resolve first name
-    const metaName = (profile?.full_name || user.user_metadata?.full_name)?.trim().split(" ")[0];
-    if (metaName) setFirstName(metaName);
-
     const dashStart = Date.now();
-    const [dashRes, countRes] = await Promise.all([
-      getDashboardData(user.id),
-      getUnreadNotificationsCount(user.id)
-    ]);
+    try {
+      const [dashRes, countRes] = await Promise.all([
+        getDashboardData(userId),
+        getUnreadNotificationsCount(userId)
+      ]);
 
-    if (dashRes.data) setData(dashRes.data);
-    setUnreadCount(countRes.count || 0);
+      if (!isMountedRef.current || requestId !== latestRequestIdRef.current) return;
 
-    console.log(`[BudgetBuddy] Dashboard Load Time took: ${Date.now() - dashStart}ms`);
+      if (dashRes.error) {
+        const networkFailure = dashRes.isNetworkError || isNetworkError(dashRes.error);
+        if (networkFailure) {
+          markOffline(true);
+        }
+        setErrorState({
+          isOffline: networkFailure,
+          message: networkFailure
+            ? "No internet connection. Connect to the internet and tap Retry to load your balances and activity."
+            : dashRes.error
+        });
+      } else if (dashRes.data) {
+        markOffline(false);
+        setErrorState(null);
+        setData(dashRes.data);
+      }
 
-    setLoading(false);
-    setRefreshing(false);
+      if (!countRes.error) {
+        setUnreadCount(countRes.count || 0);
+      }
 
-    if (typeof global !== "undefined" && (global as any).startupStartTime) {
-      const duration = Date.now() - (global as any).startupStartTime;
-      console.log(`[BudgetBuddy] TOTAL STARTUP TIME UNTIL DASHBOARD USABLE: ${duration}ms`);
-      (global as any).startupStartTime = null; // Clear it to only log once on cold startup
+      if (__DEV__) {
+        console.log(`[BudgetBuddy] Dashboard load took: ${Date.now() - dashStart}ms`);
+        if (typeof global !== "undefined" && (global as any).startupStartTime) {
+          const duration = Date.now() - (global as any).startupStartTime;
+          console.log(`[BudgetBuddy] TOTAL STARTUP TIME UNTIL DASHBOARD USABLE: ${duration}ms`);
+          (global as any).startupStartTime = null;
+        }
+      }
+    } finally {
+      if (isMountedRef.current && requestId === latestRequestIdRef.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
-  };
+  }, [userId, markOffline]);
 
   useFocusEffect(
     useCallback(() => {
-      loadDashboard();
-    }, [user, profile])
+      void loadDashboard();
+    }, [loadDashboard])
   );
+
+  // Auto-retry once when connectivity returns (no continuous polling)
+  useEffect(() => {
+    const cameBackOnline = wasOfflineRef.current && !isOffline;
+    wasOfflineRef.current = isOffline;
+
+    if (cameBackOnline && (errorState !== null || !data)) {
+      void loadDashboard();
+    }
+  }, [isOffline, errorState, data, loadDashboard]);
+
+  const handleManualRetry = async () => {
+    setRetrying(true);
+    const ok = await retryAuth();
+    if (ok) {
+      await loadDashboard(true);
+    }
+    if (isMountedRef.current) {
+      setRetrying(false);
+    }
+  };
 
   const onRefresh = () => loadDashboard(true);
 
@@ -323,7 +386,7 @@ export default function DashboardScreen() {
     return "Good evening";
   })();
 
-  if (loading && !data) {
+  if (loading && !data && !errorState) {
     return (
       <SafeAreaView style={styles.safeArea}>
         <View style={styles.wrapper}>
@@ -362,6 +425,20 @@ export default function DashboardScreen() {
           }
           showsVerticalScrollIndicator={false}
         >
+          {(isOffline || errorState?.isOffline) ? (
+            <OfflineBanner
+              message={
+                data
+                  ? "Offline — showing last loaded view. Pull or tap Retry when back online."
+                  : isSessionVerified
+                    ? "No internet connection"
+                    : "Offline mode — local session restored"
+              }
+              onRetry={handleManualRetry}
+              retrying={retrying}
+            />
+          ) : null}
+
           {/* ── A: Overall Summary / Unified Hero ───────────────────────── */}
           {data ? (
             <DashboardHero
@@ -375,8 +452,33 @@ export default function DashboardScreen() {
               unreadCount={unreadCount}
             />
           ) : (
-            <View style={styles.emptyCard}>
-              <Text style={styles.emptyText}>No groups yet. Create one to get started.</Text>
+            <View>
+              <View style={allStyles.heroStyles.headerRow}>
+                <View style={allStyles.heroStyles.headerTextContent}>
+                  <Text style={allStyles.heroStyles.greeting}>{greeting},</Text>
+                  <Text style={allStyles.heroStyles.name} numberOfLines={1}>{firstName} 👋</Text>
+                </View>
+                <View style={allStyles.heroStyles.actionsRow}>
+                  <Avatar
+                    avatarUrl={profile?.avatar_url}
+                    fullName={profile?.full_name || user?.user_metadata?.full_name || ""}
+                    email={profile?.email || user?.email || ""}
+                    size="medium"
+                    onPress={() => router.push("/(tabs)/profile")}
+                  />
+                </View>
+              </View>
+              <OfflineStateCard
+                accountHint={!isSessionVerified && user?.email ? `Local session: ${user.email}` : null}
+                message={
+                  errorState?.message ||
+                  "Unable to load your balances right now. Please check your internet connection and try again."
+                }
+                onRetry={handleManualRetry}
+                retrying={retrying}
+                retryLabel="Retry"
+                title={errorState?.isOffline || isOffline ? "You're Offline" : "Couldn't Load Dashboard"}
+              />
             </View>
           )}
 

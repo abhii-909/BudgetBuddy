@@ -1,4 +1,4 @@
-import { supabase } from "../lib/supabase";
+import { isNetworkError, supabase } from "../lib/supabase";
 import { getUserGroups } from "./groupService";
 import { calculateGroupBalances, type ExpenseSplit, type Settlement } from "./splitService";
 
@@ -121,12 +121,14 @@ const emptyDashboard: DashboardData = {
  */
 export const getDashboardData = async (
   userId: string
-): Promise<{ data: DashboardData | null; error: string | null }> => {
+): Promise<{ data: DashboardData | null; error: string | null; isNetworkError?: boolean }> => {
   try {
     // ── Round 1a: groups ──────────────────────────────────────────────────
     const groupsStart = Date.now();
     const { data: groupsData, error: groupsError } = await getUserGroups(userId);
-    console.log(`[BudgetBuddy] Group Fetch Time took: ${Date.now() - groupsStart}ms`);
+    if (__DEV__) {
+      console.log(`[BudgetBuddy] Group Fetch Time took: ${Date.now() - groupsStart}ms`);
+    }
     if (groupsError) throw new Error(groupsError);
     if (!groupsData || groupsData.length === 0) {
       return { data: emptyDashboard, error: null };
@@ -214,7 +216,25 @@ export const getDashboardData = async (
         .eq("receiver_id", userId)
         .in("group_id", groupIds),
     ]);
-    console.log(`[BudgetBuddy] Parallel Fetch took: ${Date.now() - parallelStart}ms`);
+    if (__DEV__) {
+      console.log(`[BudgetBuddy] Parallel Fetch took: ${Date.now() - parallelStart}ms`);
+    }
+
+    const failedQuery = [
+      membersRes,
+      userExpensesRes,
+      userSplitsRes,
+      userSettlementsRes,
+      recentExpensesRes,
+      recentSettlementsRes,
+      latestExpsRes,
+      latestSetsRes,
+      pendingSettlementsRes
+    ].find((res) => res.error);
+
+    if (failedQuery?.error) {
+      throw failedQuery.error;
+    }
 
     const allMembers = (membersRes.data || []) as any[];
     const userExpenses = (userExpensesRes.data || []) as any[];
@@ -406,10 +426,18 @@ export const getDashboardData = async (
         allExpenses: allExpensesForStats,
       },
       error: null,
+      isNetworkError: false,
     };
   } catch (err: any) {
-    console.error("Error in getDashboardData:", err);
-    return { data: null, error: err.message || "Failed to load dashboard data." };
+    const offline = isNetworkError(err);
+    if (!offline) {
+      console.error("Error in getDashboardData:", err);
+    }
+    return {
+      data: null,
+      error: err?.message || "Failed to load dashboard data.",
+      isNetworkError: offline,
+    };
   }
 };
 
