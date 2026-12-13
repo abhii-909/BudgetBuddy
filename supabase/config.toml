@@ -1,0 +1,5 @@
+[functions.notify-expense-added]
+verify_jwt = true
+
+[functions.process-push-receipts]
+verify_jwt = false

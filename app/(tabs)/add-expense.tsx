@@ -1,9 +1,10 @@
 import { router, useLocalSearchParams } from "expo-router";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
   Modal,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -14,32 +15,83 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import { CustomButton } from "../../components/CustomButton";
 import { Header } from "../../components/Header";
+import { OfflineBanner } from "../../components/OfflineNotice";
 import { useAuth } from "../../src/hooks/useAuth";
-import { getUserGroups, getGroupMembers, type Group } from "../../src/services/groupService";
+import {
+  getUserGroups,
+  getGroupMembers,
+  type Group,
+  type MemberProfile
+} from "../../src/services/groupService";
 import { getExpenseDetails } from "../../src/services/expenseService";
-import { addExpenseWithSplits, updateExpenseWithSplits, hasConfirmedSettlements } from "../../src/services/splitService";
-import { supabase } from "../../src/lib/supabase";
+import {
+  addExpenseWithSplits,
+  createLocalPendingExpenseWithSplits,
+  getExpenseSplitsWithProfiles,
+  hasConfirmedSettlements,
+  updateExpenseWithSplits,
+  type AddExpenseResult
+} from "../../src/services/splitService";
+import { isLocalPendingId, isUnsyncedExpenseStatus } from "../../src/db";
 import { useTheme } from "../../src/hooks/useTheme";
 import { ColorTheme } from "../../src/constants/theme";
 
+type GroupWithMembers = Group & {
+  group_members?: { user_id: string }[];
+};
+
+function buildSeededMembers(group: GroupWithMembers | null): MemberProfile[] {
+  if (!group?.group_members || group.group_members.length === 0) return [];
+  const seen = new Set<string>();
+  const seeded: MemberProfile[] = [];
+  for (const m of group.group_members) {
+    if (typeof m?.user_id === "string" && m.user_id.trim() && !seen.has(m.user_id)) {
+      seen.add(m.user_id);
+      seeded.push({
+        user_id: m.user_id,
+        joined_at: "",
+        profiles: null
+      });
+    }
+  }
+  return seeded;
+}
+
 export default function AddExpenseScreen() {
   const { groupId, expenseId } = useLocalSearchParams<{ groupId: string; expenseId: string }>();
-  const { user } = useAuth();
+  const {
+    user,
+    session,
+    isOffline,
+    isReadOnlyOffline,
+    isSessionExpiredOffline,
+    canCreateOfflineExpense,
+    retryAuth,
+    markOffline
+  } = useAuth();
+  const allowRemote = Boolean(session && !isOffline);
   const { theme } = useTheme();
   const styles = getStyles(theme);
   const isEditMode = !!expenseId;
+  const isPendingExpense = isEditMode && isLocalPendingId(expenseId);
+  const isOfflineCreateMode = isOffline && !isEditMode && canCreateOfflineExpense;
+  const savingRef = useRef(false);
+  const initialRequestIdRef = useRef(0);
+  const membersRequestIdRef = useRef(0);
 
   const [title, setTitle] = useState("");
   const [amount, setAmount] = useState("");
-  const [selectedGroup, setSelectedGroup] = useState<Group | null>(null);
+  const [selectedGroup, setSelectedGroup] = useState<GroupWithMembers | null>(null);
+  const selectedGroupRef = useRef<GroupWithMembers | null>(null);
+  selectedGroupRef.current = selectedGroup;
   const [notes, setNotes] = useState("");
   const [splitEqually, setSplitEqually] = useState(true);
 
-  const [groupMembers, setGroupMembers] = useState<any[]>([]);
+  const [groupMembers, setGroupMembers] = useState<MemberProfile[]>([]);
   const [selectedParticipants, setSelectedParticipants] = useState<string[]>([]);
   const [loadingMembers, setLoadingMembers] = useState(false);
 
-  const [groups, setGroups] = useState<(Group & { group_members: { user_id: string }[] })[]>([]);
+  const [groups, setGroups] = useState<GroupWithMembers[]>([]);
   const [loadingGroups, setLoadingGroups] = useState(true);
   const [saving, setSaving] = useState(false);
   const [showGroupModal, setShowGroupModal] = useState(false);
@@ -48,98 +100,240 @@ export default function AddExpenseScreen() {
 
   useEffect(() => {
     if (!user) return;
+    let isCancelled = false;
+    const requestId = ++initialRequestIdRef.current;
 
     const fetchInitialData = async () => {
-      setLoadingGroups(true);
-      const { data: groupsData, error: groupsError } = await getUserGroups(user.id);
-      setLoadingGroups(false);
+      if (!isEditMode) {
+        setIsEditingBlocked(false);
+        setLoadingExpense(false);
+      }
 
-      let currentGroup: Group | null = null;
+      setLoadingGroups(true);
+      const groupsRes = await getUserGroups(user.id, { allowRemote });
+      if (isCancelled || requestId !== initialRequestIdRef.current) return;
+
+      setLoadingGroups(false);
+      if (groupsRes.isNetworkError) {
+        markOffline(true);
+      }
+
+      const { data: groupsData, error: groupsError } = groupsRes;
+      let currentGroup: GroupWithMembers | null = null;
 
       if (!groupsError && groupsData) {
         setGroups(groupsData);
-        
+
         if (groupId) {
           const matched = groupsData.find((g) => g.id === groupId);
           if (matched) {
             currentGroup = matched;
+            selectedGroupRef.current = matched;
             setSelectedGroup(matched);
+            if (!isEditMode) {
+              const effectiveAllowRemote = allowRemote && !groupsRes.isNetworkError;
+              const seeded = buildSeededMembers(matched);
+              if (!effectiveAllowRemote && seeded.length > 0) {
+                setGroupMembers(seeded);
+                setSelectedParticipants(seeded.map((m) => m.user_id));
+                setLoadingMembers(false);
+              } else {
+                setGroupMembers([]);
+                setSelectedParticipants([]);
+                setLoadingMembers(true);
+              }
+            }
           }
         }
       }
 
       if (isEditMode && expenseId) {
         setLoadingExpense(true);
+        const remoteEditAllowed = allowRemote && !isLocalPendingId(expenseId);
         const [expenseRes, splitsRes] = await Promise.all([
-          getExpenseDetails(expenseId),
-          supabase.from("expense_splits").select("user_id").eq("expense_id", expenseId)
+          getExpenseDetails(expenseId, { allowRemote: remoteEditAllowed, accountId: user.id }),
+          getExpenseSplitsWithProfiles(expenseId, { allowRemote: remoteEditAllowed, accountId: user.id })
         ]);
+        if (isCancelled || requestId !== initialRequestIdRef.current) return;
+
         setLoadingExpense(false);
+        if (expenseRes.isNetworkError || splitsRes.isNetworkError) {
+          markOffline(true);
+        }
+
+        if (isLocalPendingId(expenseId) || isUnsyncedExpenseStatus(expenseRes.data?.sync_status)) {
+          setIsEditingBlocked(true);
+        }
 
         if (expenseRes.data) {
           const exp = expenseRes.data;
           setTitle(exp.title);
           setAmount(exp.amount.toString());
           setNotes(exp.notes || "");
-          
+
           if (groupsData) {
             const matched = groupsData.find((g) => g.id === exp.group_id);
             if (matched) {
               currentGroup = matched;
+              selectedGroupRef.current = matched;
               setSelectedGroup(matched);
             }
           }
 
           if (currentGroup) {
             setLoadingMembers(true);
-            const { data: membersData } = await getGroupMembers(currentGroup.id);
-            setLoadingMembers(false);
+            const membersRes = await getGroupMembers(currentGroup.id, {
+              allowRemote: remoteEditAllowed,
+              accountId: user.id
+            });
+            if (isCancelled || requestId !== initialRequestIdRef.current) return;
 
-            if (membersData) {
-              setGroupMembers(membersData);
-              
+            setLoadingMembers(false);
+            if (membersRes.isNetworkError) {
+              markOffline(true);
+            }
+
+            if (membersRes.data) {
+              setGroupMembers(membersRes.data);
+
               if (splitsRes.data) {
                 const participantIds = splitsRes.data.map((s) => s.user_id);
                 setSelectedParticipants(participantIds);
-                
-                const isEquallySplit = membersData.length === participantIds.length && 
-                  membersData.every((m) => participantIds.includes(m.user_id));
+
+                const isEquallySplit =
+                  membersRes.data.length === participantIds.length &&
+                  membersRes.data.every((m) => participantIds.includes(m.user_id));
                 setSplitEqually(isEquallySplit);
               }
             }
 
-            const { hasConfirmed } = await hasConfirmedSettlements(currentGroup.id);
-            if (hasConfirmed) {
-              setIsEditingBlocked(true);
+            if (remoteEditAllowed && !membersRes.isNetworkError) {
+              const { hasConfirmed } = await hasConfirmedSettlements(currentGroup.id);
+              if (isCancelled || requestId !== initialRequestIdRef.current) return;
+              if (hasConfirmed) {
+                setIsEditingBlocked(true);
+              }
             }
           }
         }
       }
     };
 
-    fetchInitialData();
-  }, [user, groupId, expenseId]);
+    void fetchInitialData();
+
+    return () => {
+      isCancelled = true;
+    };
+  }, [user, groupId, expenseId, allowRemote, isEditMode, markOffline]);
 
   useEffect(() => {
-    if (isEditMode || !selectedGroup) return;
+    const targetGroup = selectedGroupRef.current;
+    if (isEditMode || !targetGroup) return;
+
+    let isCancelled = false;
+    const requestId = ++membersRequestIdRef.current;
+    const targetGroupId = targetGroup.id;
+    const seededMembers = buildSeededMembers(targetGroup);
 
     const fetchMembers = async () => {
-      setLoadingMembers(true);
-      const { data, error } = await getGroupMembers(selectedGroup.id);
-      setLoadingMembers(false);
+      // Seed immediately from cached group_members when offline to avoid blocking unnecessarily
+      if (!allowRemote && seededMembers.length > 0) {
+        const seededIds = seededMembers.map((m) => m.user_id);
+        setGroupMembers(seededMembers);
+        setSelectedParticipants(seededIds);
+        setLoadingMembers(false);
 
-      if (!error && data) {
-        setGroupMembers(data);
-        setSelectedParticipants(data.map((m) => m.user_id));
+        const membersRes = await getGroupMembers(targetGroupId, {
+          allowRemote: false,
+          accountId: user?.id
+        });
+        if (isCancelled || requestId !== membersRequestIdRef.current) return;
+
+        if (!membersRes.error && membersRes.data && membersRes.data.length > 0) {
+          setGroupMembers(membersRes.data);
+        }
+        return;
+      }
+
+      setGroupMembers([]);
+      setSelectedParticipants([]);
+      setLoadingMembers(true);
+
+      const membersRes = await getGroupMembers(targetGroupId, {
+        allowRemote,
+        accountId: user?.id
+      });
+      if (isCancelled || requestId !== membersRequestIdRef.current) return;
+
+      setLoadingMembers(false);
+      if (membersRes.isNetworkError) {
+        markOffline(true);
+      }
+
+      if (!membersRes.error && membersRes.data) {
+        setGroupMembers(membersRes.data);
+        setSelectedParticipants(membersRes.data.map((m) => m.user_id));
+      } else if (seededMembers.length > 0) {
+        setGroupMembers(seededMembers);
+        setSelectedParticipants(seededMembers.map((m) => m.user_id));
+      } else {
+        setGroupMembers([]);
+        setSelectedParticipants([]);
       }
     };
 
-    fetchMembers();
-  }, [selectedGroup]);
+    void fetchMembers();
+
+    return () => {
+      isCancelled = true;
+    };
+  }, [selectedGroup?.id, allowRemote, user?.id, isEditMode, markOffline]);
+
+  const showNotice = (alertTitle: string, message: string) => {
+    if (Platform.OS === "web") {
+      window.alert(`${alertTitle}\n\n${message}`);
+      return;
+    }
+    Alert.alert(alertTitle, message);
+  };
 
   const handleSave = async () => {
+    if (savingRef.current) return;
+    if (loadingGroups || loadingMembers) {
+      showNotice("Please Wait", "Group members are still loading. Please try again in a moment.");
+      return;
+    }
+
+    if (isSessionExpiredOffline) {
+      showNotice(
+        "Session Expired",
+        "Your session has expired while offline. Connect to the internet and sign in again to save expenses."
+      );
+      return;
+    }
+    if (isEditMode && isLocalPendingId(expenseId)) {
+      showNotice(
+        "Pending Expense",
+        "Pending offline expenses cannot be edited until they are synchronized."
+      );
+      return;
+    }
+    if (isEditMode && isReadOnlyOffline) {
+      showNotice(
+        "Read-Only Offline Mode",
+        "Editing existing expenses requires an internet connection."
+      );
+      return;
+    }
+    if (!isEditMode && isOffline && !canCreateOfflineExpense) {
+      showNotice(
+        "Offline Creation Unavailable",
+        "You cannot create expenses offline in your current session state. Connect to the internet and try again."
+      );
+      return;
+    }
     if (isEditingBlocked) {
-      Alert.alert(
+      showNotice(
         "Action Blocked",
         "This expense cannot be edited because settlements have already been recorded and confirmed in this group."
       );
@@ -147,70 +341,133 @@ export default function AddExpenseScreen() {
     }
 
     if (!title.trim()) {
-      Alert.alert("Validation Error", "Please enter an expense title.");
+      showNotice("Validation Error", "Please enter an expense title.");
       return;
     }
 
     const numericAmount = parseFloat(amount);
     if (isNaN(numericAmount) || numericAmount <= 0) {
-      Alert.alert("Validation Error", "Please enter a valid amount greater than 0.");
+      showNotice("Validation Error", "Please enter a valid amount greater than 0.");
       return;
     }
 
     if (!selectedGroup) {
-      Alert.alert("Validation Error", "Please select a group.");
+      showNotice("Validation Error", "Please select a group.");
       return;
     }
 
     if (!user) {
-      Alert.alert("Error", "You must be logged in to save an expense.");
+      showNotice("Error", "You must be logged in to save an expense.");
       return;
     }
 
-    const participants = splitEqually
-      ? groupMembers.map((m) => m.user_id)
-      : selectedParticipants;
+    if (isOfflineCreateMode && groupMembers.length === 0) {
+      showNotice(
+        "Group Members Not Cached",
+        "This group's member list is not saved offline yet. Open this group while online first before adding offline expenses."
+      );
+      return;
+    }
+
+    const participants = Array.from(
+      new Set(
+        splitEqually
+          ? groupMembers.map((m) => m.user_id)
+          : selectedParticipants
+      )
+    );
 
     if (participants.length === 0) {
-      Alert.alert("Validation Error", "Please select at least one participant to split the bill.");
+      showNotice("Validation Error", "Please select at least one participant to split the bill.");
       return;
     }
 
+    savingRef.current = true;
     setSaving(true);
-    let res;
-    if (isEditMode && expenseId) {
-      res = await updateExpenseWithSplits(
-        expenseId,
-        title,
-        numericAmount,
-        selectedGroup.id,
-        participants,
-        notes
-      );
-    } else {
-      res = await addExpenseWithSplits(
-        title,
-        numericAmount,
-        user.id,
-        selectedGroup.id,
-        participants,
-        notes
-      );
-    }
-    setSaving(false);
+    try {
+      let res: AddExpenseResult;
+      let savedOffline = false;
 
-    if (res.error) {
-      Alert.alert("Failed to save expense", res.error);
-    } else {
-      Alert.alert(
-        "Success", 
-        isEditMode ? "Expense updated successfully!" : "Expense saved successfully!"
-      );
-      router.back();
+      if (isEditMode && expenseId) {
+        const editRes = await updateExpenseWithSplits(
+          expenseId,
+          title,
+          numericAmount,
+          selectedGroup.id,
+          participants,
+          notes
+        );
+        res = { data: null, error: editRes.error };
+      } else if (isOfflineCreateMode) {
+        const localRes = await createLocalPendingExpenseWithSplits(
+          user.id,
+          title,
+          numericAmount,
+          user.id,
+          selectedGroup.id,
+          participants,
+          notes
+        );
+        res = { data: null, error: localRes.error };
+        savedOffline = !localRes.error;
+      } else {
+        res = await addExpenseWithSplits(
+          title,
+          numericAmount,
+          user.id,
+          selectedGroup.id,
+          participants,
+          notes
+        );
+        if (res.isNetworkError) {
+          markOffline(true);
+        }
+      }
+
+      if (res.error) {
+        if (!isEditMode && !savedOffline && (res.isAmbiguous || res.isNetworkError)) {
+          showNotice(
+            "Could Not Confirm Save",
+            "We could not confirm whether this expense was saved online due to a connection issue. Please check the group before retrying so a duplicate expense is not created."
+          );
+        } else {
+          showNotice("Failed to save expense", res.error);
+        }
+      } else {
+        showNotice(
+          savedOffline ? "Saved Offline" : "Success",
+          isEditMode
+            ? "Expense updated successfully!"
+            : savedOffline
+              ? "Saved locally (Pending sync)"
+              : "Expense saved successfully!"
+        );
+        router.back();
+      }
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
     }
   };
 
   const isGroupLocked = !!groupId || isEditMode;
+  const isFormBlocked =
+    isEditingBlocked ||
+    isSessionExpiredOffline ||
+    (isEditMode && (isReadOnlyOffline || isPendingExpense)) ||
+    (!isEditMode && isOffline && !canCreateOfflineExpense);
+
+  const bannerMessage = isSessionExpiredOffline
+    ? "Session expired offline – connect to the internet and sign in again to add or edit expenses."
+    : isEditMode && isPendingExpense
+      ? "Pending offline expense – editing is disabled until it is synchronized."
+      : isEditMode && isReadOnlyOffline
+        ? "Offline – editing existing expenses requires an internet connection."
+        : isOfflineCreateMode
+          ? "Offline mode – new expenses are saved locally as Pending sync."
+          : isReadOnlyOffline
+            ? "Offline – creating or editing expenses requires an internet connection."
+            : null;
 
   if (loadingExpense) {
     return (
@@ -235,39 +492,50 @@ export default function AddExpenseScreen() {
           title={isEditMode ? "Edit Expense" : "Add Expense"} 
         />
 
+        {bannerMessage ? (
+          <OfflineBanner
+            message={bannerMessage}
+            onRetry={() => {
+              void retryAuth();
+            }}
+          />
+        ) : null}
+
         <View style={styles.formCard}>
           {isEditingBlocked ? (
             <View style={styles.warningBanner}>
               <Text style={styles.warningText}>
-                ⚠️ This expense cannot be edited because settlements have already been recorded and confirmed in this group.
+                {isPendingExpense
+                  ? "Pending offline expenses cannot be edited until they are synchronized."
+                  : "⚠️ This expense cannot be edited because settlements have already been recorded and confirmed in this group."}
               </Text>
             </View>
           ) : null}
 
           <Text style={styles.label}>Expense Title</Text>
           <TextInput
-            editable={!isEditingBlocked}
+            editable={!isFormBlocked}
             onChangeText={setTitle}
             placeholder="Dinner, rent, movie tickets..."
             placeholderTextColor={theme.textMuted}
-            style={[styles.input, isEditingBlocked && styles.inputDisabled]}
+            style={[styles.input, isFormBlocked && styles.inputDisabled]}
             value={title}
           />
 
           <Text style={styles.label}>Amount</Text>
           <TextInput
-            editable={!isEditingBlocked}
+            editable={!isFormBlocked}
             keyboardType="decimal-pad"
             onChangeText={setAmount}
             placeholder="₹0.00"
             placeholderTextColor={theme.textMuted}
-            style={[styles.input, isEditingBlocked && styles.inputDisabled]}
+            style={[styles.input, isFormBlocked && styles.inputDisabled]}
             value={amount}
           />
 
           <Text style={styles.label}>Group</Text>
           <Pressable
-            disabled={isGroupLocked || loadingGroups || isEditingBlocked}
+            disabled={isGroupLocked || loadingGroups || isFormBlocked}
             onPress={() => setShowGroupModal(true)}
             style={[styles.selector, isGroupLocked && styles.selectorDisabled]}
           >
@@ -283,12 +551,12 @@ export default function AddExpenseScreen() {
 
           <Text style={styles.label}>Notes</Text>
           <TextInput
-            editable={!isEditingBlocked}
+            editable={!isFormBlocked}
             multiline
             onChangeText={setNotes}
             placeholder="Add optional notes"
             placeholderTextColor={theme.textMuted}
-            style={[styles.input, styles.notes, isEditingBlocked && styles.inputDisabled]}
+            style={[styles.input, styles.notes, isFormBlocked && styles.inputDisabled]}
             textAlignVertical="top"
             value={notes}
           />
@@ -296,12 +564,12 @@ export default function AddExpenseScreen() {
           <Text style={styles.label}>Split Type</Text>
           <View style={styles.splitTypeContainer}>
             <Pressable
-              disabled={isEditingBlocked}
+              disabled={isFormBlocked}
               onPress={() => setSplitEqually(true)}
               style={[
                 styles.splitTypeOption, 
                 splitEqually && styles.splitTypeOptionSelected,
-                isEditingBlocked && styles.disabledOption
+                isFormBlocked && styles.disabledOption
               ]}
             >
               <Text style={[styles.splitTypeOptionText, splitEqually && styles.splitTypeOptionTextSelected]}>
@@ -309,12 +577,12 @@ export default function AddExpenseScreen() {
               </Text>
             </Pressable>
             <Pressable
-              disabled={isEditingBlocked}
+              disabled={isFormBlocked}
               onPress={() => setSplitEqually(false)}
               style={[
                 styles.splitTypeOption, 
                 !splitEqually && styles.splitTypeOptionSelected,
-                isEditingBlocked && styles.disabledOption
+                isFormBlocked && styles.disabledOption
               ]}
             >
               <Text style={[styles.splitTypeOptionText, !splitEqually && styles.splitTypeOptionTextSelected]}>
@@ -322,6 +590,13 @@ export default function AddExpenseScreen() {
               </Text>
             </Pressable>
           </View>
+
+          {selectedGroup && loadingMembers && splitEqually ? (
+            <View style={styles.membersLoadingRow}>
+              <ActivityIndicator color={theme.primary} size="small" />
+              <Text style={styles.membersLoadingText}>Loading group members...</Text>
+            </View>
+          ) : null}
 
           {!splitEqually && selectedGroup ? (
             <View style={styles.checklistContainer}>
@@ -337,7 +612,7 @@ export default function AddExpenseScreen() {
 
                   return (
                     <Pressable
-                      disabled={isEditingBlocked}
+                      disabled={isFormBlocked}
                       key={member.user_id}
                       onPress={() => {
                         if (isChecked) {
@@ -355,7 +630,7 @@ export default function AddExpenseScreen() {
                       <View style={[
                         styles.checkbox, 
                         isChecked && styles.checkboxChecked,
-                        isEditingBlocked && styles.disabledCheckbox
+                        isFormBlocked && styles.disabledCheckbox
                       ]}>
                         {isChecked ? <Text style={styles.checkboxTick}>✓</Text> : null}
                       </View>
@@ -368,10 +643,20 @@ export default function AddExpenseScreen() {
           ) : null}
 
           <CustomButton
-            disabled={saving || isEditingBlocked}
+            disabled={saving || isFormBlocked || loadingGroups || loadingMembers}
             onPress={handleSave}
             style={styles.saveButton}
-            title={saving ? "Saving..." : isEditMode ? "Save Changes" : "Save Expense"}
+            title={
+              saving
+                ? "Saving..."
+                : loadingGroups || loadingMembers
+                  ? "Loading Members..."
+                  : isEditMode
+                    ? "Save Changes"
+                    : isOfflineCreateMode
+                      ? "Save Offline Expense"
+                      : "Save Expense"
+            }
           />
         </View>
       </ScrollView>
@@ -396,7 +681,20 @@ export default function AddExpenseScreen() {
                   <Pressable
                     key={item.id}
                     onPress={() => {
-                      setSelectedGroup(item);
+                      if (item.id !== selectedGroup?.id) {
+                        const seeded = buildSeededMembers(item);
+                        if (!allowRemote && seeded.length > 0) {
+                          setGroupMembers(seeded);
+                          setSelectedParticipants(seeded.map((m) => m.user_id));
+                          setLoadingMembers(false);
+                        } else {
+                          setGroupMembers([]);
+                          setSelectedParticipants([]);
+                          setLoadingMembers(true);
+                        }
+                        selectedGroupRef.current = item;
+                        setSelectedGroup(item);
+                      }
                       setShowGroupModal(false);
                     }}
                     style={styles.groupItem}
@@ -578,6 +876,18 @@ const getStyles = (theme: ColorTheme) => StyleSheet.create({
     fontSize: 13,
     textAlign: "center",
     marginVertical: 10
+  },
+  membersLoadingRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    marginTop: 6,
+    marginBottom: 4
+  },
+  membersLoadingText: {
+    color: theme.textMuted,
+    fontSize: 13,
+    fontWeight: "600"
   },
   saveButton: {
     marginTop: 22

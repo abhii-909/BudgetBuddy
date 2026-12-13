@@ -1,6 +1,11 @@
-import React, { useState, useEffect } from "react";
+import React, { useContext, useState, useEffect } from "react";
 import { StyleSheet, Text, View, Image, Pressable, ActivityIndicator } from "react-native";
-import { getAvatarSignedUrl } from "../src/services/avatarService";
+import { AuthContext } from "../src/contexts/AuthContext";
+import {
+  getAvatarSignedUrl,
+  getCachedAvatarSignedUrl,
+  invalidateAvatarSignedUrlCache
+} from "../src/services/avatarService";
 import { getAvatarInitial } from "../src/utils/avatar";
 import { useTheme } from "../src/hooks/useTheme";
 import { ColorTheme } from "../src/constants/theme";
@@ -31,32 +36,49 @@ export function Avatar({
   loading = false,
 }: AvatarProps) {
   const { theme } = useTheme();
+  const authContext = useContext(AuthContext);
+  const isOffline = authContext?.isOffline ?? false;
   const styles = getStyles(theme);
   const pixelSize = SIZE_MAP[size];
   const initials = getAvatarInitial(fullName || "", email || "");
 
-  // Resolve the storage path to a signed URL asynchronously.
-  // This works for both public and private Supabase buckets.
-  const [resolvedUrl, setResolvedUrl] = useState<string | null>(null);
+  // Seed synchronously from the in-memory signed URL cache to avoid initials flicker.
+  const [resolvedUrl, setResolvedUrl] = useState<string | null>(() =>
+    getCachedAvatarSignedUrl(avatarUrl)
+  );
 
   useEffect(() => {
     let cancelled = false;
 
-    if (avatarUrl) {
-      getAvatarSignedUrl(avatarUrl).then((url) => {
-        if (!cancelled) {
-          console.log("[Avatar] Resolved signed URL:", url ? "✅ obtained" : "❌ null");
-          setResolvedUrl(url);
-        }
-      });
-    } else {
+    if (!avatarUrl) {
       setResolvedUrl(null);
+      return;
     }
+
+    const cached = getCachedAvatarSignedUrl(avatarUrl);
+    if (cached) {
+      setResolvedUrl(cached);
+      return;
+    }
+
+    if (isOffline) {
+      setResolvedUrl(null);
+      return;
+    }
+
+    getAvatarSignedUrl(avatarUrl, { allowNetwork: true }).then((url) => {
+      if (!cancelled) {
+        if (__DEV__) {
+          console.log("[Avatar] Resolved signed URL:", url ? "✅ obtained" : "❌ null");
+        }
+        setResolvedUrl(url);
+      }
+    });
 
     return () => {
       cancelled = true;
     };
-  }, [avatarUrl]);
+  }, [avatarUrl, isOffline]);
 
   const containerStyle = [
     styles.container,
@@ -70,9 +92,13 @@ export function Avatar({
           source={{ uri: resolvedUrl }}
           style={{ width: pixelSize, height: pixelSize, borderRadius: pixelSize / 2 }}
           resizeMode="cover"
-          onError={(e) =>
-            console.error("[Avatar] Image load error:", e.nativeEvent.error, "URL:", resolvedUrl)
-          }
+          onError={(e) => {
+            invalidateAvatarSignedUrlCache(avatarUrl);
+            setResolvedUrl(null);
+            if (__DEV__) {
+              console.error("[Avatar] Image load error:", e.nativeEvent.error, "URL:", resolvedUrl);
+            }
+          }}
         />
       ) : (
         <View style={[styles.fallback, { width: pixelSize, height: pixelSize, borderRadius: pixelSize / 2 }]}>

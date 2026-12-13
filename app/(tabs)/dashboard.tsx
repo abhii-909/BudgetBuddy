@@ -3,6 +3,8 @@ import { router, useFocusEffect } from "expo-router";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
+  Platform,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -14,6 +16,12 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { Header } from "../../components/Header";
 import { EmptyState } from "../../components/EmptyState";
 import { OfflineBanner, OfflineStateCard } from "../../components/OfflineNotice";
+import { SyncStatusBadge } from "../../components/SyncStatusBadge";
+import {
+  countPendingExpensesForAccount,
+  getUnsyncedExpenseSummaryForAccount,
+  isUnsyncedExpenseStatus
+} from "../../src/db";
 import { useAuth } from "../../src/hooks/useAuth";
 import { isNetworkError } from "../../src/lib/supabase";
 import {
@@ -24,8 +32,9 @@ import {
   type GroupSummary,
   type PendingAction,
 } from "../../src/services/dashboardService";
+import { subscribeToSyncEvents } from "../../src/services/syncService";
 import { getUnreadNotificationsCount } from "../../src/services/notificationService";
-import { formatCurrency } from "../../src/utils/format";
+import { formatCurrency, formatLastSynced } from "../../src/utils/format";
 import { Avatar } from "../../components/Avatar";
 import { useTheme } from "../../src/hooks/useTheme";
 import { ColorTheme } from "../../src/constants/theme";
@@ -207,7 +216,16 @@ function GroupCard({ summary }: { summary: GroupSummary }) {
             <Text style={groupCardStyles.avatarText}>{summary.groupName.charAt(0).toUpperCase()}</Text>
           </View>
           <View style={groupCardStyles.nameContainer}>
-            <Text style={groupCardStyles.name} numberOfLines={1}>{summary.groupName}</Text>
+            <View style={groupCardStyles.nameRow}>
+              <Text style={groupCardStyles.name} numberOfLines={1}>{summary.groupName}</Text>
+              {(summary.pendingExpensesCount ?? 0) > 0 ? (
+                <View style={groupCardStyles.pendingBadge}>
+                  <Text style={groupCardStyles.pendingBadgeText}>
+                    {summary.pendingExpensesCount} pending
+                  </Text>
+                </View>
+              ) : null}
+            </View>
             <Text style={groupCardStyles.memberCount}>
               {summary.memberCount} member{summary.memberCount !== 1 ? "s" : ""} · {formatCurrency(summary.totalExpenses)} total
             </Text>
@@ -254,7 +272,12 @@ function ActivityRow({ item }: { item: ActivityItem }) {
         <Text style={[activityStyles.iconText, { color: config.color }]}>{config.icon}</Text>
       </View>
       <View style={activityStyles.content}>
-        <Text style={activityStyles.title} numberOfLines={1}>{item.title}</Text>
+        <View style={activityStyles.titleRow}>
+          <Text style={activityStyles.title} numberOfLines={1}>{item.title}</Text>
+          {isUnsyncedExpenseStatus(item.sync_status) ? (
+            <SyncStatusBadge size="compact" status={item.sync_status} />
+          ) : null}
+        </View>
         <Text style={activityStyles.subtitle} numberOfLines={1}>{item.subtitle}</Text>
       </View>
       <View style={activityStyles.right}>
@@ -270,7 +293,20 @@ function ActivityRow({ item }: { item: ActivityItem }) {
 // ─── Main Screen ──────────────────────────────────────────────────────────────
 
 export default function DashboardScreen() {
-  const { user, profile, isOffline, isSessionVerified, retryAuth, markOffline } = useAuth();
+  const {
+    user,
+    profile,
+    session,
+    isOffline,
+    isSessionVerified,
+    isSessionExpiredOffline,
+    isReadOnlyOffline,
+    canCreateOfflineExpense,
+    retryAuth,
+    markOffline,
+    logout,
+    isLoggingOut
+  } = useAuth();
   const { theme, isDark } = useTheme();
   const allStyles = getStyles(theme);
   const { styles, skeletonStyles } = allStyles;
@@ -279,11 +315,21 @@ export default function DashboardScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
+  const [dataSource, setDataSource] = useState<"remote" | "cache" | null>(null);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [refreshFailed, setRefreshFailed] = useState(false);
   const [errorState, setErrorState] = useState<{ message: string; isOffline: boolean } | null>(null);
 
   const isMountedRef = useRef(true);
+  const loggingOutRef = useRef(false);
   const latestRequestIdRef = useRef(0);
   const wasOfflineRef = useRef(isOffline);
+  const hasDataRef = useRef(false);
+  const userIdRef = useRef<string | undefined>(undefined);
+  const cacheRefreshInFlightRef = useRef(false);
+  const cacheRefreshQueuedRef = useRef(false);
+  hasDataRef.current = Boolean(data);
+  userIdRef.current = user?.id;
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -296,36 +342,67 @@ export default function DashboardScreen() {
     (profile?.full_name || user?.user_metadata?.full_name)?.trim().split(" ")[0] || "there";
 
   const userId = user?.id;
+  const allowRemote = Boolean(session);
 
   const loadDashboard = useCallback(async (isRefreshing = false) => {
     if (!userId) return;
 
     const requestId = ++latestRequestIdRef.current;
-    if (isRefreshing) setRefreshing(true);
-    else setLoading(true);
+    if (isRefreshing) {
+      setRefreshing(true);
+    } else if (!hasDataRef.current) {
+      setLoading(true);
+    }
 
     const dashStart = Date.now();
     try {
+      if (!isRefreshing && allowRemote) {
+        const cachedRes = await getDashboardData(userId, { allowRemote: false });
+        if (!isMountedRef.current || requestId !== latestRequestIdRef.current) return;
+        if (!cachedRes.error && cachedRes.data) {
+          setDataSource(cachedRes.source ?? "cache");
+          setLastSyncedAt(cachedRes.lastSyncedAt ?? null);
+          setErrorState(null);
+          setData(cachedRes.data);
+          setLoading(false);
+        }
+      }
+
       const [dashRes, countRes] = await Promise.all([
-        getDashboardData(userId),
-        getUnreadNotificationsCount(userId)
+        getDashboardData(userId, { allowRemote }),
+        getUnreadNotificationsCount(userId, { allowRemote })
       ]);
 
       if (!isMountedRef.current || requestId !== latestRequestIdRef.current) return;
 
-      if (dashRes.error) {
-        const networkFailure = dashRes.isNetworkError || isNetworkError(dashRes.error);
+      if (dashRes.error || !dashRes.data) {
+        const networkFailure = Boolean(dashRes.isNetworkError || isNetworkError(dashRes.error));
         if (networkFailure) {
           markOffline(true);
         }
+        setRefreshFailed(Boolean(isRefreshing && data));
         setErrorState({
-          isOffline: networkFailure,
-          message: networkFailure
-            ? "No internet connection. Connect to the internet and tap Retry to load your balances and activity."
-            : dashRes.error
+          isOffline: networkFailure || isSessionExpiredOffline,
+          message:
+            networkFailure || isSessionExpiredOffline
+              ? "No saved information available. Connect to the internet and tap Retry to sync your balances."
+              : dashRes.error || "Failed to load dashboard data."
         });
-      } else if (dashRes.data) {
-        markOffline(false);
+      } else {
+        const fromCache = dashRes.source === "cache";
+        const networkFallback = Boolean(dashRes.isNetworkError);
+        if (fromCache && networkFallback) {
+          markOffline(true);
+          setRefreshFailed(true);
+        } else if (!fromCache) {
+          markOffline(false);
+          setRefreshFailed(false);
+        } else {
+          setRefreshFailed(false);
+        }
+
+        setDataSource(dashRes.source ?? null);
+        setLastSyncedAt(dashRes.lastSyncedAt ?? null);
         setErrorState(null);
         setData(dashRes.data);
       }
@@ -348,7 +425,45 @@ export default function DashboardScreen() {
         setRefreshing(false);
       }
     }
-  }, [userId, markOffline]);
+  }, [userId, allowRemote, isSessionExpiredOffline, markOffline]);
+
+  const refreshDashboardFromCacheCoalesced = useCallback(async () => {
+    const targetUserId = userIdRef.current;
+    if (!targetUserId || !isMountedRef.current) return;
+
+    if (cacheRefreshInFlightRef.current) {
+      cacheRefreshQueuedRef.current = true;
+      return;
+    }
+
+    cacheRefreshInFlightRef.current = true;
+    try {
+      do {
+        cacheRefreshQueuedRef.current = false;
+        const activeId = userIdRef.current;
+        if (!activeId || !isMountedRef.current) break;
+
+        const requestId = ++latestRequestIdRef.current;
+        const cachedRes = await getDashboardData(activeId, { allowRemote: false });
+        if (
+          !isMountedRef.current ||
+          requestId !== latestRequestIdRef.current ||
+          userIdRef.current !== activeId
+        ) {
+          continue;
+        }
+        if (!cachedRes.error && cachedRes.data) {
+          setDataSource(cachedRes.source ?? "cache");
+          setLastSyncedAt(cachedRes.lastSyncedAt ?? null);
+          setErrorState(null);
+          setData(cachedRes.data);
+          setLoading(false);
+        }
+      } while (cacheRefreshQueuedRef.current && isMountedRef.current);
+    } finally {
+      cacheRefreshInFlightRef.current = false;
+    }
+  }, []);
 
   useFocusEffect(
     useCallback(() => {
@@ -356,15 +471,52 @@ export default function DashboardScreen() {
     }, [loadDashboard])
   );
 
+  useEffect(() => {
+    if (!userId) return;
+
+    return subscribeToSyncEvents((event) => {
+      if (
+        !isMountedRef.current ||
+        userIdRef.current !== userId ||
+        event.accountId !== userId
+      ) {
+        return;
+      }
+
+      if (event.type === "item_syncing" && event.localExpenseId) {
+        const activityId = `expense-${event.localExpenseId}`;
+        setData((prev) =>
+          prev
+            ? {
+                ...prev,
+                recentActivity: prev.recentActivity.map((act) =>
+                  act.id === activityId ? { ...act, sync_status: "syncing" } : act
+                )
+              }
+            : prev
+        );
+        return;
+      }
+
+      if (
+        event.type === "item_synced" ||
+        event.type === "item_failed" ||
+        event.type === "item_requeued"
+      ) {
+        void refreshDashboardFromCacheCoalesced();
+      }
+    });
+  }, [userId, refreshDashboardFromCacheCoalesced]);
+
   // Auto-retry once when connectivity returns (no continuous polling)
   useEffect(() => {
     const cameBackOnline = wasOfflineRef.current && !isOffline;
     wasOfflineRef.current = isOffline;
 
-    if (cameBackOnline && (errorState !== null || !data)) {
+    if (cameBackOnline && (errorState !== null || !data || dataSource === "cache")) {
       void loadDashboard();
     }
-  }, [isOffline, errorState, data, loadDashboard]);
+  }, [isOffline, errorState, data, dataSource, loadDashboard]);
 
   const handleManualRetry = async () => {
     setRetrying(true);
@@ -378,6 +530,23 @@ export default function DashboardScreen() {
   };
 
   const onRefresh = () => loadDashboard(true);
+
+  const offlineBannerMessage = (() => {
+    const syncText = lastSyncedAt ? ` · Last synced ${formatLastSynced(lastSyncedAt)}` : "";
+    if (isSessionExpiredOffline) {
+      return `Offline – showing saved data (read-only)${syncText}`;
+    }
+    if (refreshFailed && data) {
+      return `Refresh failed – showing saved data${syncText}`;
+    }
+    if (dataSource === "cache" && data) {
+      return `Offline – showing saved data${syncText}`;
+    }
+    if (isOffline || errorState?.isOffline) {
+      return "Offline – no internet connection";
+    }
+    return null;
+  })();
 
   const greeting = (() => {
     const h = new Date().getHours();
@@ -425,15 +594,9 @@ export default function DashboardScreen() {
           }
           showsVerticalScrollIndicator={false}
         >
-          {(isOffline || errorState?.isOffline) ? (
+          {offlineBannerMessage ? (
             <OfflineBanner
-              message={
-                data
-                  ? "Offline — showing last loaded view. Pull or tap Retry when back online."
-                  : isSessionVerified
-                    ? "No internet connection"
-                    : "Offline mode — local session restored"
-              }
+              message={offlineBannerMessage}
               onRetry={handleManualRetry}
               retrying={retrying}
             />
@@ -469,15 +632,89 @@ export default function DashboardScreen() {
                 </View>
               </View>
               <OfflineStateCard
-                accountHint={!isSessionVerified && user?.email ? `Local session: ${user.email}` : null}
+                accountHint={!isSessionVerified && user?.email ? `Saved account: ${user.email}` : null}
                 message={
                   errorState?.message ||
-                  "Unable to load your balances right now. Please check your internet connection and try again."
+                  "No saved information available. Connect to the internet and tap Retry."
                 }
                 onRetry={handleManualRetry}
+                onSecondaryPress={isSessionExpiredOffline ? () => router.push("/login") : undefined}
+                onTertiaryPress={
+                  isSessionExpiredOffline
+                    ? () => {
+                        if (loggingOutRef.current || isLoggingOut) {
+                          return;
+                        }
+                        void (async () => {
+                          loggingOutRef.current = true;
+                          try {
+                            if (user?.id) {
+                              let summary;
+                              try {
+                                summary = await getUnsyncedExpenseSummaryForAccount(user.id);
+                              } catch {
+                                Alert.alert(
+                                  "Unable to Verify Offline Data",
+                                  "Could not check unsynchronized expenses safely right now. Sign-out was cancelled to protect your local data."
+                                );
+                                return;
+                              }
+
+                              if (summary.total > 0) {
+                                const pendingTotal = summary.pending + summary.syncing;
+                                const details = [
+                                  pendingTotal > 0 ? `${pendingTotal} pending` : null,
+                                  summary.failed > 0 ? `${summary.failed} failed` : null
+                                ]
+                                  .filter(Boolean)
+                                  .join(" and ");
+                                const msg = `You have ${
+                                  details || `${summary.total} unsynced`
+                                } offline expense${
+                                  summary.total === 1 ? "" : "s"
+                                } on this device. Connect to sync or resolve them in History before logging out.`;
+                                if (Platform.OS === "web") {
+                                  if (window.confirm(`${msg}\n\nOpen History now?`)) {
+                                    router.push("/(tabs)/history");
+                                  }
+                                  return;
+                                }
+                                Alert.alert("Cannot Log Out Yet", msg, [
+                                  { text: "Cancel", style: "cancel" },
+                                  {
+                                    text: "View History",
+                                    onPress: () => {
+                                      router.push("/(tabs)/history");
+                                    }
+                                  }
+                                ]);
+                                return;
+                              }
+                            }
+
+                            const result = await logout();
+                            if (result.blocked || result.error) {
+                              Alert.alert(
+                                result.blocked ? "Cannot Log Out Yet" : "Logout Failed",
+                                result.error || "Please wait a moment and try again."
+                              );
+                            }
+                          } finally {
+                            loggingOutRef.current = false;
+                          }
+                        })();
+                      }
+                    : undefined
+                }
                 retrying={retrying}
                 retryLabel="Retry"
-                title={errorState?.isOffline || isOffline ? "You're Offline" : "Couldn't Load Dashboard"}
+                secondaryLabel={isSessionExpiredOffline ? "Sign In Again" : undefined}
+                tertiaryLabel={isSessionExpiredOffline ? "Log Out" : undefined}
+                title={
+                  errorState?.isOffline || isOffline || isSessionExpiredOffline
+                    ? "No Saved Information Available"
+                    : "Couldn't Load Dashboard"
+                }
               />
             </View>
           )}
@@ -539,12 +776,14 @@ export default function DashboardScreen() {
         </ScrollView>
 
         {/* FAB */}
-        <Pressable
-          onPress={() => router.push("/(tabs)/add-expense")}
-          style={({ pressed }) => [styles.fab, pressed && styles.fabPressed]}
-        >
-          <Text style={styles.fabText}>+</Text>
-        </Pressable>
+        {canCreateOfflineExpense ? (
+          <Pressable
+            onPress={() => router.push("/(tabs)/add-expense")}
+            style={({ pressed }) => [styles.fab, pressed && styles.fabPressed]}
+          >
+            <Text style={styles.fabText}>+</Text>
+          </Pressable>
+        ) : null}
       </View>
     </SafeAreaView>
   );
@@ -874,11 +1113,28 @@ const getStyles = (theme: ColorTheme) => {
     nameContainer: {
       flex: 1,
     },
+    nameRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 8,
+      marginBottom: 2,
+    },
     name: {
       color: theme.text,
       fontSize: 16,
       fontWeight: "800",
-      marginBottom: 2,
+      flexShrink: 1,
+    },
+    pendingBadge: {
+      backgroundColor: theme.warningSoft,
+      borderRadius: 8,
+      paddingHorizontal: 7,
+      paddingVertical: 2,
+    },
+    pendingBadgeText: {
+      color: theme.warning,
+      fontSize: 10,
+      fontWeight: "700",
     },
     memberCount: {
       color: theme.textMuted,
@@ -951,7 +1207,13 @@ const getStyles = (theme: ColorTheme) => {
     },
     iconText: { fontSize: 16, fontWeight: "800" },
     content: { flex: 1 },
-    title: { color: theme.text, fontSize: 14, fontWeight: "700", marginBottom: 4 },
+    titleRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 6,
+      marginBottom: 4,
+    },
+    title: { color: theme.text, fontSize: 14, fontWeight: "700", flexShrink: 1 },
     subtitle: { color: theme.textMuted, fontSize: 12, fontWeight: "500" },
     right: { alignItems: "flex-end", marginLeft: 12 },
     amount: { color: theme.text, fontSize: 14, fontWeight: "800", marginBottom: 4 },

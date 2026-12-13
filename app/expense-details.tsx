@@ -1,5 +1,5 @@
 import { router, useLocalSearchParams } from "expo-router";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -14,77 +14,186 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { Header } from "../components/Header";
 import { CustomButton } from "../components/CustomButton";
 import { Avatar } from "../components/Avatar";
+import { OfflineBanner, OfflineStateCard } from "../components/OfflineNotice";
+import { SyncStatusBadge } from "../components/SyncStatusBadge";
+import {
+  isDeletableOfflineExpenseStatus,
+  isLocalPendingId,
+  isUnsyncedExpenseStatus
+} from "../src/db";
 import { useAuth } from "../src/hooks/useAuth";
 import { getExpenseDetails, type ExpenseWithPayer } from "../src/services/expenseService";
 import { getGroupDetails, type GroupDetails } from "../src/services/groupService";
-import { supabase } from "../src/lib/supabase";
-import { formatCurrency } from "../src/utils/format";
-import { deleteExpense } from "../src/services/splitService";
+import { formatCurrency, formatLastSynced } from "../src/utils/format";
+import {
+  deleteExpense,
+  deleteLocalPendingExpense,
+  getExpenseSplitsWithProfiles,
+  type SplitWithProfileRow
+} from "../src/services/splitService";
+import {
+  subscribeToSyncEvents,
+  syncExpenseById
+} from "../src/services/syncService";
+import {
+  formatUserSyncError,
+  getManualRetryFeedback,
+  validateManualRetryEligibility
+} from "../src/utils/syncErrorFormat";
 import { useTheme } from "../src/hooks/useTheme";
 import { ColorTheme } from "../src/constants/theme";
 
-type SplitWithProfile = {
-  id: string;
-  amount_owed: number;
-  user_id: string;
-  profiles: {
-    full_name: string;
-    email: string;
-    avatar_url: string | null;
-  } | null;
-};
+type SplitWithProfile = SplitWithProfileRow;
 
 export default function ExpenseDetailsScreen() {
   const { expenseId, groupId } = useLocalSearchParams<{ expenseId: string; groupId: string }>();
-  const { user: currentUser } = useAuth();
+  const {
+    user: currentUser,
+    session,
+    isOffline,
+    isLoggingOut,
+    isSessionExpiredOffline,
+    isReadOnlyOffline,
+    retryAuth,
+    markOffline
+  } = useAuth();
   const { theme } = useTheme();
   const styles = getStyles(theme);
 
   const [loading, setLoading] = useState(true);
+  const [retrying, setRetrying] = useState(false);
+  const [isRetryingSync, setIsRetryingSync] = useState(false);
   const [expense, setExpense] = useState<ExpenseWithPayer | null>(null);
   const [splits, setSplits] = useState<SplitWithProfile[]>([]);
   const [group, setGroup] = useState<GroupDetails | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
+  const deletingRef = useRef(false);
+  const retryingSyncRef = useRef(false);
+  const isMountedRef = useRef(true);
+  const latestRequestIdRef = useRef(0);
+  const accountIdRef = useRef<string | undefined>(undefined);
+  const expenseRef = useRef<ExpenseWithPayer | null>(null);
+  const [dataSource, setDataSource] = useState<"remote" | "cache" | null>(null);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [offlineEmptyError, setOfflineEmptyError] = useState<string | null>(null);
 
-  const loadExpenseData = async () => {
+  const allowRemote = Boolean(session && !isOffline);
+  const accountId = currentUser?.id;
+  accountIdRef.current = accountId;
+  expenseRef.current = expense;
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const loadExpenseData = async (options?: { silent?: boolean; allowRemoteOverride?: boolean }) => {
     if (!expenseId || !groupId) return;
-    setLoading(true);
-    
+    const requestId = ++latestRequestIdRef.current;
+    const requestAccountId = accountId;
+    if (!options?.silent) {
+      setLoading(true);
+    }
+
+    const cacheOpts = {
+      allowRemote: options?.allowRemoteOverride ?? allowRemote,
+      accountId: requestAccountId
+    };
     const [expenseRes, splitsRes, groupRes] = await Promise.all([
-      getExpenseDetails(expenseId),
-      supabase
-        .from("expense_splits")
-        .select(`
-          id,
-          amount_owed,
-          user_id,
-          profiles:user_id (
-            full_name,
-            email,
-            avatar_url
-          )
-        `)
-        .eq("expense_id", expenseId),
-      getGroupDetails(groupId)
+      getExpenseDetails(expenseId, cacheOpts),
+      getExpenseSplitsWithProfiles(expenseId, cacheOpts),
+      getGroupDetails(groupId, cacheOpts)
     ]);
 
-    setLoading(false);
-
-    if (expenseRes.error) {
-      Alert.alert("Error", expenseRes.error);
+    if (
+      !isMountedRef.current ||
+      requestId !== latestRequestIdRef.current ||
+      accountIdRef.current !== requestAccountId
+    ) {
       return;
     }
 
+    setLoading(false);
+
+    if (expenseRes.error || !expenseRes.data) {
+      setExpense(null);
+      setSplits([]);
+      if (expenseRes.isNetworkError) {
+        markOffline(true);
+        setOfflineEmptyError(expenseRes.error || "Expense details are not saved offline yet.");
+      } else {
+        setOfflineEmptyError(null);
+        if (!options?.silent) {
+          Alert.alert("Error", expenseRes.error || "Failed to load expense details.");
+        }
+      }
+      return;
+    }
+
+    setOfflineEmptyError(null);
     setExpense(expenseRes.data);
-    setSplits((splitsRes.data as unknown as SplitWithProfile[]) || []);
+    setDataSource(expenseRes.source ?? null);
+    setLastSyncedAt(expenseRes.lastSyncedAt ?? null);
+    if (expenseRes.source === "remote") {
+      markOffline(false);
+    } else if (expenseRes.isNetworkError) {
+      markOffline(true);
+    }
+    setSplits(splitsRes.data || []);
     if (groupRes.data) {
       setGroup(groupRes.data);
     }
   };
 
   useEffect(() => {
-    loadExpenseData();
-  }, [expenseId, groupId]);
+    void loadExpenseData();
+  }, [expenseId, groupId, allowRemote, accountId]);
+
+  useEffect(() => {
+    if (!accountId || !expenseId) return;
+
+    return subscribeToSyncEvents((event) => {
+      if (!isMountedRef.current || accountIdRef.current !== accountId || event.accountId !== accountId) {
+        return;
+      }
+
+      const activeExpense = expenseRef.current;
+      const matchesExpense =
+        (event.localExpenseId &&
+          (event.localExpenseId === expenseId || event.localExpenseId === activeExpense?.id)) ||
+        (event.serverExpenseId &&
+          (event.serverExpenseId === expenseId || event.serverExpenseId === activeExpense?.id));
+
+      if (!matchesExpense) {
+        return;
+      }
+
+      if (event.type === "item_syncing") {
+        setExpense((prev) =>
+          prev ? { ...prev, sync_status: "syncing", sync_error: null } : prev
+        );
+        return;
+      }
+
+      if (event.type === "item_synced" || event.type === "item_failed" || event.type === "item_requeued") {
+        void loadExpenseData({ silent: true, allowRemoteOverride: false });
+      }
+    });
+  }, [accountId, expenseId, groupId]);
+
+  const handleRetryConnection = async () => {
+    setRetrying(true);
+    const ok = await retryAuth();
+    if (!isMountedRef.current) return;
+    if (ok) {
+      await loadExpenseData();
+    }
+    if (isMountedRef.current) {
+      setRetrying(false);
+    }
+  };
 
   const showMessage = (title: string, message: string) => {
     if (Platform.OS === "web") {
@@ -94,25 +203,187 @@ export default function ExpenseDetailsScreen() {
     Alert.alert(title, message);
   };
 
-  const performDelete = async () => {
-    if (!expenseId || !groupId) return;
-    setIsDeleting(true);
-    const { error } = await deleteExpense(expenseId, groupId);
-    setIsDeleting(false);
+  const isCreator = Boolean(currentUser?.id && expense && currentUser.id === expense.paid_by);
+  const isSyncingExpense = Boolean(expense && expense.sync_status === "syncing");
+  const isUnsyncedExpense = Boolean(
+    expense && (isUnsyncedExpenseStatus(expense.sync_status) || isLocalPendingId(expense.id))
+  );
+  const isPendingLocalExpense = Boolean(
+    expense &&
+      isDeletableOfflineExpenseStatus(expense.sync_status) &&
+      isLocalPendingId(expense.id)
+  );
+  const canManualRetry = Boolean(
+    isCreator && expense && expense.sync_status === "failed" && isLocalPendingId(expense.id)
+  );
+  const canDeleteExpense =
+    isCreator &&
+    (isPendingLocalExpense || isSyncingExpense || (!isReadOnlyOffline && !isUnsyncedExpense));
 
-    if (error) {
-      showMessage("Failed to delete expense", error);
-    } else {
-      showMessage("Success", "Expense deleted successfully!");
-      router.back();
+  const handleRetrySync = async () => {
+    if (!expense || retryingSyncRef.current || isRetryingSync || deletingRef.current || isDeleting) {
+      return;
+    }
+
+    const eligibility = validateManualRetryEligibility({
+      accountId,
+      paidBy: expense.paid_by,
+      syncStatus: expense.sync_status,
+      isLoggingOut,
+      isSessionExpiredOffline,
+      isOffline
+    });
+
+    if (!eligibility.allowed) {
+      showMessage(eligibility.title, eligibility.message);
+      return;
+    }
+
+    if (!accountId) return;
+
+    retryingSyncRef.current = true;
+    setIsRetryingSync(true);
+    try {
+      const result = await syncExpenseById(accountId, expense.id, { allowFailedRetry: true });
+      if (!isMountedRef.current || accountIdRef.current !== accountId) {
+        return;
+      }
+
+      const feedback = getManualRetryFeedback(result);
+      if (feedback.needsRefreshFromCache) {
+        await loadExpenseData({ silent: true, allowRemoteOverride: false });
+      }
+      if (!isMountedRef.current || accountIdRef.current !== accountId) {
+        return;
+      }
+
+      if (feedback.status === "synced" || feedback.status === "already_synced") {
+        showMessage("Synced", "Expense synchronized successfully!");
+      } else if (feedback.title && feedback.message) {
+        showMessage(feedback.title, feedback.message);
+      }
+    } catch (err: any) {
+      if (!isMountedRef.current || accountIdRef.current !== accountId) {
+        return;
+      }
+      const feedback = getManualRetryFeedback(null, err?.message || "Sync retry failed.");
+      await loadExpenseData({ silent: true, allowRemoteOverride: false });
+      if (isMountedRef.current && feedback.title && feedback.message) {
+        showMessage(feedback.title, feedback.message);
+      }
+    } finally {
+      retryingSyncRef.current = false;
+      if (isMountedRef.current) {
+        setIsRetryingSync(false);
+      }
+    }
+  };
+
+  const performDelete = async () => {
+    if (deletingRef.current || !expenseId || !groupId || !expense) return;
+    if (expense.sync_status === "syncing") {
+      showMessage(
+        "Sync in Progress",
+        "This expense is currently syncing. Wait a moment and try again."
+      );
+      return;
+    }
+
+    deletingRef.current = true;
+    setIsDeleting(true);
+
+    try {
+      const isPendingTarget =
+        isDeletableOfflineExpenseStatus(expense.sync_status) && isLocalPendingId(expense.id);
+
+      if (isPendingTarget) {
+        if (!accountId) {
+          showMessage("Error", "You must be signed in to delete this pending expense.");
+          return;
+        }
+        const { error, code } = await deleteLocalPendingExpense(accountId, expense.id);
+        if (error) {
+          if (
+            code === "ALREADY_SYNCED" ||
+            code === "NOT_FOUND" ||
+            code === "SYNC_IN_PROGRESS"
+          ) {
+            await loadExpenseData();
+          }
+          showMessage("Failed to delete expense", error);
+          return;
+        }
+        showMessage("Success", "Pending expense deleted from this device.");
+        router.back();
+        return;
+      }
+
+      if (isUnsyncedExpenseStatus(expense.sync_status) || isLocalPendingId(expense.id)) {
+        await loadExpenseData();
+        showMessage(
+          "Invalid Expense State",
+          "This expense's synchronization state changed. Please review and try again."
+        );
+        return;
+      }
+
+      const { error } = await deleteExpense(expense.id, groupId, { accountId });
+      if (error) {
+        showMessage("Failed to delete expense", error);
+      } else {
+        showMessage("Success", "Expense deleted successfully!");
+        router.back();
+      }
+    } finally {
+      deletingRef.current = false;
+      setIsDeleting(false);
     }
   };
 
   const handleDelete = () => {
-    if (!expenseId || !groupId) return;
+    if (deletingRef.current || isDeleting || !expense || !expenseId || !groupId) return;
+    if (currentUser?.id !== expense.paid_by) {
+      showMessage("Permission Denied", "You can only delete expenses that you created.");
+      return;
+    }
 
-    const confirmMessage =
-      "Are you sure you want to delete this expense? This will recalculate everyone's balances.";
+    if (expense.sync_status === "syncing") {
+      showMessage(
+        "Sync in Progress",
+        "This expense is currently syncing. Wait a moment and try again."
+      );
+      return;
+    }
+
+    const isPendingTarget =
+      isDeletableOfflineExpenseStatus(expense.sync_status) && isLocalPendingId(expense.id);
+
+    if (!isPendingTarget) {
+      if (isUnsyncedExpenseStatus(expense.sync_status) || isLocalPendingId(expense.id)) {
+        void loadExpenseData();
+        showMessage(
+          "Invalid Expense State",
+          "This expense's synchronization state changed. Please review and try again."
+        );
+        return;
+      }
+      if (isReadOnlyOffline) {
+        showMessage(
+          "Read-Only Offline Mode",
+          "You are currently offline. Reconnect to delete expenses."
+        );
+        return;
+      }
+    }
+
+    const confirmTitle = isPendingTarget
+      ? expense.sync_status === "failed"
+        ? "Delete Failed Expense"
+        : "Delete Pending Expense"
+      : "Delete Expense";
+    const confirmMessage = isPendingTarget
+      ? "Delete this unsynced expense? It has not been uploaded and will be permanently removed from this device."
+      : "Are you sure you want to delete this expense? This will recalculate everyone's balances.";
 
     if (Platform.OS === "web") {
       if (window.confirm(confirmMessage)) {
@@ -121,7 +392,7 @@ export default function ExpenseDetailsScreen() {
       return;
     }
 
-    Alert.alert("Delete Expense", confirmMessage, [
+    Alert.alert(confirmTitle, confirmMessage, [
       { text: "Cancel", style: "cancel" },
       {
         text: "Delete",
@@ -144,6 +415,23 @@ export default function ExpenseDetailsScreen() {
   }
 
   if (!expense) {
+    if (offlineEmptyError) {
+      return (
+        <SafeAreaView style={styles.safeArea}>
+          <View style={[styles.content, { flex: 1, justifyContent: "center" }]}>
+            <OfflineStateCard
+              message={offlineEmptyError}
+              onRetry={handleRetryConnection}
+              onSecondaryPress={() => router.back()}
+              retrying={retrying}
+              retryLabel="Retry"
+              secondaryLabel="Go Back"
+              title="No Saved Information Available"
+            />
+          </View>
+        </SafeAreaView>
+      );
+    }
     return (
       <SafeAreaView style={styles.safeArea}>
         <View style={styles.errorContainer}>
@@ -179,9 +467,41 @@ export default function ExpenseDetailsScreen() {
 
         <Header subtitle="Expense Details" title={expense.title} />
 
+        {(() => {
+          const syncText = lastSyncedAt ? ` · Last synced ${formatLastSynced(lastSyncedAt)}` : "";
+          const bannerMsg = isSessionExpiredOffline
+            ? `Offline – showing saved data (read-only)${syncText}`
+            : dataSource === "cache" && isOffline
+              ? `Refresh failed – showing saved data${syncText}`
+              : isOffline
+                ? `Offline – showing saved data${syncText}`
+                : null;
+          return bannerMsg ? (
+            <OfflineBanner
+              message={bannerMsg}
+              onRetry={handleRetryConnection}
+              retrying={retrying}
+            />
+          ) : null;
+        })()}
+
         <View style={styles.detailsCard}>
           <Text style={styles.amountText}>{formatCurrency(expense.amount)}</Text>
           <Text style={styles.titleText}>{expense.title}</Text>
+          {isUnsyncedExpenseStatus(expense.sync_status) ? (
+            <SyncStatusBadge
+              size="detail"
+              status={expense.sync_status}
+              style={styles.statusBadge}
+            />
+          ) : null}
+          {expense.sync_status === "failed" ? (
+            <View style={styles.syncErrorBox}>
+              <Text style={styles.syncErrorText}>
+                {formatUserSyncError(expense.sync_error)}
+              </Text>
+            </View>
+          ) : null}
           
           <View style={styles.divider} />
           
@@ -227,15 +547,38 @@ export default function ExpenseDetailsScreen() {
           })}
         </View>
 
-        {currentUser?.id === expense.paid_by && (
+        {(canManualRetry || canDeleteExpense) && (
           <View style={styles.actionContainer}>
-            <CustomButton
-              disabled={isDeleting}
-              onPress={handleDelete}
-              style={styles.actionButton}
-              title={isDeleting ? "Deleting..." : "Delete Expense"}
-              variant="danger"
-            />
+            {canManualRetry && (
+              <CustomButton
+                disabled={isRetryingSync || isDeleting || isLoggingOut}
+                onPress={() => {
+                  void handleRetrySync();
+                }}
+                style={styles.actionButton}
+                title={isRetryingSync ? "Retrying..." : "Retry Sync"}
+                variant="primary"
+              />
+            )}
+            {canDeleteExpense && (
+              <CustomButton
+                disabled={isDeleting || isRetryingSync}
+                onPress={handleDelete}
+                style={styles.actionButton}
+                title={
+                  isDeleting
+                    ? "Deleting..."
+                    : isSyncingExpense
+                      ? "Syncing Expense..."
+                      : isPendingLocalExpense
+                        ? expense.sync_status === "failed"
+                          ? "Delete Failed Expense"
+                          : "Delete Pending Expense"
+                        : "Delete Expense"
+                }
+                variant={isSyncingExpense ? "secondary" : "danger"}
+              />
+            )}
           </View>
         )}
       </ScrollView>
@@ -418,5 +761,23 @@ const getStyles = (theme: ColorTheme) => StyleSheet.create({
   },
   actionButton: {
     flex: 1
+  },
+  statusBadge: {
+    marginTop: 8
+  },
+  syncErrorBox: {
+    marginTop: 8,
+    backgroundColor: theme.dangerSoft,
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    width: "100%"
+  },
+  syncErrorText: {
+    color: theme.danger,
+    fontSize: 12,
+    fontWeight: "600",
+    textAlign: "center",
+    lineHeight: 17
   }
 });

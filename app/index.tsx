@@ -3,7 +3,7 @@ import { useState } from "react";
 import { ActivityIndicator, Image, StyleSheet, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { CustomButton } from "../components/CustomButton";
-import { OfflineBanner, OfflineStateCard } from "../components/OfflineNotice";
+import { OfflineBanner } from "../components/OfflineNotice";
 import { useAuth } from "../src/hooks/useAuth";
 import { useTheme } from "../src/hooks/useTheme";
 import { ColorTheme } from "../src/constants/theme";
@@ -11,13 +11,11 @@ import { ColorTheme } from "../src/constants/theme";
 export default function WelcomeScreen() {
   const {
     session,
-    user,
     loading,
     isPasswordRecovery,
     isSessionExpiredOffline,
     isOffline,
-    retryAuth,
-    logout
+    retryAuth
   } = useAuth();
   const { theme } = useTheme();
   const styles = getStyles(theme);
@@ -47,27 +45,7 @@ export default function WelcomeScreen() {
     );
   }
 
-  if (isSessionExpiredOffline) {
-    return (
-      <OfflineStateCard
-        accountHint={user?.email ? `Signed in as ${user.email}` : null}
-        fullScreen
-        message="You are offline and your saved session needs to be refreshed. Reconnect to the internet and tap Retry, or sign in again."
-        onRetry={handleRetryConnection}
-        onSecondaryPress={openLogin}
-        onTertiaryPress={() => {
-          void logout();
-        }}
-        retrying={retrying}
-        retryLabel="Retry Connection"
-        secondaryLabel="Sign In Again"
-        tertiaryLabel="Log Out"
-        title="Offline — Session Expired"
-      />
-    );
-  }
-
-  if (session && !isPasswordRecovery) {
+  if ((session || isSessionExpiredOffline) && !isPasswordRecovery) {
     return <Redirect href="/(tabs)/dashboard" />;
   }
 

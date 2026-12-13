@@ -1,5 +1,5 @@
 import { router, useFocusEffect } from "expo-router";
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Pressable,
@@ -14,15 +14,24 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { GroupCard } from "../../components/GroupCard";
 import { Header } from "../../components/Header";
 import { EmptyState } from "../../components/EmptyState";
+import { OfflineBanner, OfflineStateCard } from "../../components/OfflineNotice";
 import { useAuth } from "../../src/hooks/useAuth";
 import { getUserGroups, type Group } from "../../src/services/groupService";
-import { formatCurrency } from "../../src/utils/format";
+import { formatCurrency, formatLastSynced } from "../../src/utils/format";
 import { useTheme } from "../../src/hooks/useTheme";
 import { ColorTheme } from "../../src/constants/theme";
 
 export default function GroupsScreen() {
-  const { user } = useAuth();
-  const { theme, isDark } = useTheme();
+  const {
+    user,
+    session,
+    isOffline,
+    isSessionExpiredOffline,
+    isReadOnlyOffline,
+    retryAuth,
+    markOffline
+  } = useAuth();
+  const { theme } = useTheme();
   const styles = getStyles(theme);
   const [groupsList, setGroupsList] = useState<
     (Group & {
@@ -32,41 +41,110 @@ export default function GroupsScreen() {
   >([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [retrying, setRetrying] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
+  const [dataSource, setDataSource] = useState<"remote" | "cache" | null>(null);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [offlineEmptyError, setOfflineEmptyError] = useState<string | null>(null);
 
-  const fetchGroups = async (isRefreshing = false) => {
+  const isMountedRef = useRef(true);
+  const latestRequestIdRef = useRef(0);
+  const hasGroupsRef = useRef(false);
+  hasGroupsRef.current = groupsList.length > 0;
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const allowRemote = Boolean(session);
+
+  const fetchGroups = useCallback(async (isRefreshing = false) => {
     if (!user) return;
+    const requestId = ++latestRequestIdRef.current;
+
     if (isRefreshing) {
       setRefreshing(true);
-    } else {
+    } else if (!hasGroupsRef.current) {
       setLoading(true);
     }
 
-    const { data, error } = await getUserGroups(user.id);
+    try {
+      if (!isRefreshing && allowRemote) {
+        const cachedRes = await getUserGroups(user.id, { allowRemote: false });
+        if (!isMountedRef.current || requestId !== latestRequestIdRef.current) return;
+        if (!cachedRes.error && cachedRes.data && (cachedRes.data.length > 0 || cachedRes.lastSyncedAt)) {
+          setOfflineEmptyError(null);
+          setDataSource(cachedRes.source ?? "cache");
+          setLastSyncedAt(cachedRes.lastSyncedAt ?? null);
+          setGroupsList(cachedRes.data);
+          setLoading(false);
+        }
+      }
 
-    setLoading(false);
-    setRefreshing(false);
+      const res = await getUserGroups(user.id, { allowRemote });
+      if (!isMountedRef.current || requestId !== latestRequestIdRef.current) return;
 
-    if (error) {
-      console.error("Failed to fetch groups:", error);
-    } else if (data) {
-      setGroupsList(data);
+      if (res.error || !res.data) {
+        if (res.isNetworkError) {
+          markOffline(true);
+          setOfflineEmptyError(res.error || "No saved groups available offline.");
+        } else {
+          console.error("Failed to fetch groups:", res.error);
+        }
+        return;
+      }
+
+      setOfflineEmptyError(null);
+      setDataSource(res.source ?? null);
+      setLastSyncedAt(res.lastSyncedAt ?? null);
+      if (res.source === "remote") {
+        markOffline(false);
+      } else if (res.isNetworkError) {
+        markOffline(true);
+      }
+      setGroupsList(res.data);
+    } finally {
+      if (isMountedRef.current && requestId === latestRequestIdRef.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
-  };
+  }, [user, allowRemote, markOffline]);
 
   useFocusEffect(
     useCallback(() => {
-      fetchGroups();
-    }, [user])
+      void fetchGroups();
+    }, [fetchGroups])
   );
 
   const onRefresh = () => {
-    fetchGroups(true);
+    void fetchGroups(true);
+  };
+
+  const handleRetry = async () => {
+    setRetrying(true);
+    const ok = await retryAuth();
+    if (ok) {
+      await fetchGroups(true);
+    }
+    setRetrying(false);
   };
 
   const filteredGroups = groupsList.filter((group) =>
     group.name.toLowerCase().includes(searchQuery.toLowerCase())
   );
+
+  const syncText = lastSyncedAt ? ` · Last synced ${formatLastSynced(lastSyncedAt)}` : "";
+  const bannerMessage = isSessionExpiredOffline
+    ? `Offline – showing saved data (read-only)${syncText}`
+    : dataSource === "cache" && isOffline
+      ? `Refresh failed – showing saved data${syncText}`
+      : isOffline
+        ? `Offline – showing saved data${syncText}`
+        : null;
 
   return (
     <SafeAreaView style={styles.safeArea}>
@@ -85,6 +163,14 @@ export default function GroupsScreen() {
         >
           <Header subtitle="Shared spaces" title="Groups" />
 
+          {bannerMessage ? (
+            <OfflineBanner
+              message={bannerMessage}
+              onRetry={handleRetry}
+              retrying={retrying}
+            />
+          ) : null}
+
           <View style={styles.searchBox}>
             <Text style={styles.searchIcon}>🔍</Text>
             <TextInput
@@ -96,19 +182,29 @@ export default function GroupsScreen() {
             />
           </View>
 
-          {loading ? (
+          {loading && groupsList.length === 0 ? (
             <View style={styles.skeletonContainer}>
               <View style={styles.skeletonCard} />
               <View style={styles.skeletonCard} />
               <View style={styles.skeletonCard} />
             </View>
+          ) : offlineEmptyError && groupsList.length === 0 ? (
+            <OfflineStateCard
+              message={offlineEmptyError}
+              onRetry={handleRetry}
+              retrying={retrying}
+              retryLabel="Retry"
+              title="No Saved Information Available"
+            />
           ) : filteredGroups.length === 0 ? (
             <EmptyState
-              actionText={searchQuery ? undefined : "Create Group"}
+              actionText={searchQuery || isReadOnlyOffline ? undefined : "Create Group"}
               description={
                 searchQuery
                   ? "Try searching for something else."
-                  : "Create a group to start splitting bills with friends."
+                  : isReadOnlyOffline
+                    ? "No groups found in saved offline data."
+                    : "Create a group to start splitting bills with friends."
               }
               icon="👥"
               onActionPress={() => router.push("/create-group")}
@@ -144,12 +240,14 @@ export default function GroupsScreen() {
           )}
         </ScrollView>
 
-        <Pressable
-          onPress={() => router.push("/create-group")}
-          style={({ pressed }) => [styles.fab, pressed && styles.fabPressed]}
-        >
-          <Text style={styles.fabText}>+</Text>
-        </Pressable>
+        {!isReadOnlyOffline ? (
+          <Pressable
+            onPress={() => router.push("/create-group")}
+            style={({ pressed }) => [styles.fab, pressed && styles.fabPressed]}
+          >
+            <Text style={styles.fabText}>+</Text>
+          </Pressable>
+        ) : null}
       </View>
     </SafeAreaView>
   );

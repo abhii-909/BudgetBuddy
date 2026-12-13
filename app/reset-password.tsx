@@ -1,6 +1,7 @@
 import { router } from "expo-router";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import {
+  Alert,
   Image,
   KeyboardAvoidingView,
   Platform,
@@ -13,6 +14,7 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { CustomButton } from "../components/CustomButton";
+import { getUnsyncedExpenseSummaryForAccount } from "../src/db";
 import { useAuth } from "../src/hooks/useAuth";
 import { useTheme } from "../src/hooks/useTheme";
 import { ColorTheme } from "../src/constants/theme";
@@ -21,17 +23,19 @@ import { updatePassword } from "../src/services/authService";
 const MIN_PASSWORD_LENGTH = 6;
 
 export default function ResetPasswordScreen() {
-  const { clearPasswordRecovery, logout } = useAuth();
+  const { user, clearPasswordRecovery, isLoggingOut, logout } = useAuth();
   const { theme } = useTheme();
   const styles = getStyles(theme);
 
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [loading, setLoading] = useState(false);
+  const [goingToLogin, setGoingToLogin] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
   const [isSuccess, setIsSuccess] = useState(false);
 
   const [focusedField, setFocusedField] = useState<"password" | "confirmPassword" | null>(null);
+  const goingToLoginRef = useRef(false);
 
   const handleUpdatePassword = async () => {
     setErrorMessage("");
@@ -67,9 +71,55 @@ export default function ResetPasswordScreen() {
   };
 
   const handleGoToLogin = async () => {
-    // Sign out of the temporary password recovery session so user logs in fresh
-    await logout();
-    router.replace("/login");
+    if (goingToLoginRef.current || goingToLogin || isLoggingOut) {
+      return;
+    }
+
+    goingToLoginRef.current = true;
+    setGoingToLogin(true);
+    try {
+      if (user?.id) {
+        let summary;
+        try {
+          summary = await getUnsyncedExpenseSummaryForAccount(user.id);
+        } catch {
+          Alert.alert(
+            "Unable to Verify Offline Data",
+            "Could not check unsynchronized expenses safely right now. Sign-out was cancelled to protect your local data."
+          );
+          return;
+        }
+
+        if (summary.total > 0) {
+          const pendingTotal = summary.pending + summary.syncing;
+          const parts: string[] = [];
+          if (pendingTotal > 0) parts.push(`${pendingTotal} pending`);
+          if (summary.failed > 0) parts.push(`${summary.failed} failed`);
+          const msg = `You have ${
+            parts.join(" and ") || `${summary.total} unsynced`
+          } offline expense${
+            summary.total === 1 ? "" : "s"
+          } on this device. Connect to sync or resolve them before signing out.`;
+          Alert.alert("Cannot Log Out Yet", msg);
+          return;
+        }
+      }
+
+      // Sign out of the temporary password recovery session so user logs in fresh
+      const result = await logout();
+      if (result.blocked || result.error) {
+        Alert.alert(
+          result.blocked ? "Cannot Log Out Yet" : "Logout Failed",
+          result.error || "Please wait a moment and try again."
+        );
+        return;
+      }
+
+      router.replace("/login");
+    } finally {
+      goingToLoginRef.current = false;
+      setGoingToLogin(false);
+    }
   };
 
   return (
@@ -104,9 +154,10 @@ export default function ResetPasswordScreen() {
                 </View>
 
                 <CustomButton
+                  disabled={goingToLogin || isLoggingOut}
                   onPress={handleGoToLogin}
                   style={styles.submitButton}
-                  title="Go to Login"
+                  title={goingToLogin || isLoggingOut ? "Signing Out..." : "Go to Login"}
                 />
               </View>
             ) : (
@@ -149,6 +200,7 @@ export default function ResetPasswordScreen() {
                 />
 
                 <Pressable
+                  disabled={goingToLogin || isLoggingOut}
                   onPress={handleGoToLogin}
                   style={styles.cancelLink}
                 >

@@ -2,7 +2,7 @@
   "expo": {
     "name": "BudgetBuddy",
     "slug": "budget-buddy",
-    "version": "0.4.0",
+    "version": "4.5.2",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "scheme": "budgetbuddy",
@@ -11,7 +11,7 @@
     "splash": {
       "image": "./assets/splash-image.png",
       "resizeMode": "contain",
-      "backgroundColor": "#4F46E5"
+      "backgroundColor": "#5b8fae"
     },
     "plugins": [
       "expo-router",
@@ -21,7 +21,15 @@
           "photosPermission": "BudgetBuddy needs access to your photos to set a profile picture."
         }
       ],
-      "expo-font"
+      "expo-font",
+      "expo-sqlite",
+      [
+        "expo-notifications",
+        {
+          "color": "#10B981",
+          "defaultChannel": "default"
+        }
+      ]
     ],
     "ios": {
       "supportsTablet": true,
@@ -29,7 +37,11 @@
     },
     "android": {
       "package": "com.budgetbuddy.app",
+      "googleServicesFile": "./google-services.json",
       "softwareKeyboardLayoutMode": "resize",
+      "permissions": [
+        "android.permission.POST_NOTIFICATIONS"
+      ],
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#F8FAFC"

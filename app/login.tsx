@@ -2,6 +2,7 @@ import { Redirect, router } from "expo-router";
 import { useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
   Image,
   KeyboardAvoidingView,
   Platform,
@@ -14,6 +15,7 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { CustomButton } from "../components/CustomButton";
+import { getUnsyncedExpenseSummaryForAccount } from "../src/db";
 import { useAuth } from "../src/hooks/useAuth";
 import { useTheme } from "../src/hooks/useTheme";
 import { ColorTheme } from "../src/constants/theme";
@@ -23,7 +25,15 @@ const isValidEmail = (email: string) => {
 };
 
 export default function LoginScreen() {
-  const { login, session, loading, isPasswordRecovery } = useAuth();
+  const {
+    login,
+    session,
+    loading,
+    isPasswordRecovery,
+    user,
+    isSessionExpiredOffline,
+    isLoggingOut
+  } = useAuth();
   const { theme } = useTheme();
   const styles = getStyles(theme);
   const [email, setEmail] = useState("");
@@ -59,20 +69,9 @@ export default function LoginScreen() {
     return "";
   };
 
-  const handleLogin = async () => {
-    const validationError = validateForm();
-
-    setErrorMessage("");
-
-    if (validationError) {
-      setErrorMessage(validationError);
-      return;
-    }
-
+  const performLogin = async (trimmedEmail: string) => {
     setLoadingLogin(true);
-
-    const { error } = await login(email.trim(), password);
-
+    const { error } = await login(trimmedEmail, password);
     setLoadingLogin(false);
 
     if (error) {
@@ -81,6 +80,71 @@ export default function LoginScreen() {
     }
 
     router.replace("/(tabs)/dashboard");
+  };
+
+  const handleLogin = async () => {
+    if (loadingLogin || isLoggingOut) {
+      return;
+    }
+
+    const validationError = validateForm();
+    setErrorMessage("");
+
+    if (validationError) {
+      setErrorMessage(validationError);
+      return;
+    }
+
+    const trimmedEmail = email.trim();
+    const isSwitchingExpiredOfflineAccount = Boolean(
+      !isPasswordRecovery &&
+        !session &&
+        isSessionExpiredOffline &&
+        user?.id &&
+        trimmedEmail.toLowerCase() !== (user.email ?? "").trim().toLowerCase()
+    );
+
+    if (isSwitchingExpiredOfflineAccount && user?.id) {
+      let unsyncedCount: number | null = null;
+      try {
+        const summary = await getUnsyncedExpenseSummaryForAccount(user.id);
+        unsyncedCount = summary.total;
+      } catch {
+        unsyncedCount = null;
+      }
+
+      if (unsyncedCount === null || unsyncedCount > 0) {
+        const accountLabel = user.email || "the previous account";
+        const countDescription =
+          unsyncedCount === null
+            ? "may have unsynchronized offline expenses"
+            : `still has ${unsyncedCount} unsynchronized offline expense${
+                unsyncedCount === 1 ? "" : "s"
+              }`;
+        const warningMsg = `${accountLabel} ${countDescription} saved on this device. Switching accounts will keep those expenses stored locally under ${accountLabel}; they will not be visible or uploaded from the new account. Continue switching accounts?`;
+
+        if (Platform.OS === "web") {
+          if (!window.confirm(warningMsg)) {
+            return;
+          }
+          await performLogin(trimmedEmail);
+          return;
+        }
+
+        Alert.alert("Switch Account?", warningMsg, [
+          { text: "Cancel", style: "cancel" },
+          {
+            text: "Switch Account",
+            onPress: () => {
+              void performLogin(trimmedEmail);
+            }
+          }
+        ]);
+        return;
+      }
+    }
+
+    await performLogin(trimmedEmail);
   };
 
   return (
@@ -164,9 +228,10 @@ export default function LoginScreen() {
             ) : null}
 
             <CustomButton
+              disabled={loadingLogin || isLoggingOut}
               onPress={() => {
-                if (!loadingLogin) {
-                  handleLogin();
+                if (!loadingLogin && !isLoggingOut) {
+                  void handleLogin();
                 }
               }}
               style={styles.submitButton}

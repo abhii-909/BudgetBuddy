@@ -19,7 +19,7 @@ import { useTheme } from "../src/hooks/useTheme";
 import { ColorTheme } from "../src/constants/theme";
 
 export default function CreateGroupScreen() {
-  const { user } = useAuth();
+  const { user, isReadOnlyOffline, isSessionExpiredOffline } = useAuth();
   const { theme } = useTheme();
   const styles = getStyles(theme);
   const [name, setName] = useState("");
@@ -30,6 +30,13 @@ export default function CreateGroupScreen() {
   const [isFocused, setIsFocused] = useState(false);
 
   const handleCreateGroup = async () => {
+    if (isReadOnlyOffline) {
+      setErrorMessage(
+        `You are offline${isSessionExpiredOffline ? " with an expired session" : ""}. Reconnect to create a group.`
+      );
+      return;
+    }
+
     if (!name.trim()) {
       setErrorMessage("Please enter a group name.");
       return;

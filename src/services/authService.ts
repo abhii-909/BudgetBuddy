@@ -1,5 +1,5 @@
 import * as Linking from "expo-linking";
-import { supabase } from "../lib/supabase";
+import { isNetworkError, supabase } from "../lib/supabase";
 
 type AuthCredentials = {
   email: string;
@@ -145,7 +145,10 @@ export const signIn = async ({ email, password }: AuthCredentials) => {
   }
 };
 
-export const signOut = async () => {
+export const signOut = async (): Promise<{
+  error: string | null;
+  isNetworkError?: boolean;
+}> => {
   try {
     const { error } = await supabase.auth.signOut();
 
@@ -156,7 +159,8 @@ export const signOut = async () => {
     return { error: null };
   } catch (error) {
     return {
-      error: getAuthErrorMessage(error)
+      error: getAuthErrorMessage(error),
+      isNetworkError: isNetworkError(error)
     };
   }
 };

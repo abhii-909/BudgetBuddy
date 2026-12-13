@@ -1,10 +1,11 @@
 import { Ionicons } from "@expo/vector-icons";
-import { router } from "expo-router";
-import { useEffect, useState, useCallback } from "react";
+import { router, useFocusEffect } from "expo-router";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
   Modal,
+  Platform,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -15,22 +16,44 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { CustomButton } from "../../components/CustomButton";
+import { OfflineBanner } from "../../components/OfflineNotice";
 import { useAuth } from "../../src/hooks/useAuth";
-import { supabase } from "../../src/lib/supabase";
+import {
+  getProfileById,
+  getUnsyncedExpenseSummaryForAccount,
+  upsertProfile,
+  type UnsyncedExpenseSummary
+} from "../../src/db";
+import { isNetworkError, supabase } from "../../src/lib/supabase";
 import { Avatar } from "../../components/Avatar";
 import { pickAndUploadAvatar, deleteAvatar } from "../../src/services/avatarService";
 import { getDashboardData, type DashboardData } from "../../src/services/dashboardService";
-import { formatCurrency } from "../../src/utils/format";
+import { getConfirmedSettlementsCountForUser } from "../../src/services/splitService";
+import { formatCurrency, formatLastSynced } from "../../src/utils/format";
 import { useTheme } from "../../src/hooks/useTheme";
 import { ColorTheme } from "../../src/constants/theme";
 
 export default function ProfileScreen() {
-  const { logout, user, updateDisplayName, refreshProfile } = useAuth();
+  const {
+    logout,
+    user,
+    profile: authProfile,
+    session,
+    isOffline,
+    isLoggingOut,
+    isSessionExpiredOffline,
+    isReadOnlyOffline,
+    updateDisplayName,
+    refreshProfile,
+    retryAuth,
+    markOffline
+  } = useAuth();
   const { theme, isDark, setThemeMode } = useTheme();
   const styles = getStyles(theme);
   
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [retrying, setRetrying] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const [savingName, setSavingName] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -39,76 +62,312 @@ export default function ProfileScreen() {
   const [profile, setProfile] = useState<{ full_name: string; email: string; created_at: string | null; avatar_url: string | null } | null>(null);
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
   const [settlementsCount, setSettlementsCount] = useState(0);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
 
   // Edit Name Modal State
   const [showEditModal, setShowEditModal] = useState(false);
   const [newName, setNewName] = useState("");
 
-  const loadProfileData = async (isRefreshing = false) => {
+  const allowRemote = Boolean(session);
+  const PROFILE_CACHE_STALE_MS = 60_000;
+
+  const isMountedRef = useRef(true);
+  const loggingOutRef = useRef(false);
+  const latestRequestIdRef = useRef(0);
+  const hasDashboardRef = useRef(false);
+  hasDashboardRef.current = Boolean(dashboard);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const loadProfileData = useCallback(async (isRefreshing = false) => {
     if (!user) return;
+    const requestId = ++latestRequestIdRef.current;
+
     if (isRefreshing) {
       setRefreshing(true);
-    } else {
+    } else if (!hasDashboardRef.current) {
       setLoading(true);
     }
 
     try {
-      // Parallel fetches: profile, dashboard details, and settlement count
-      const [profileRes, dashboardRes, settlementsRes] = await Promise.all([
-        supabase
-          .from("profiles")
-          .select("full_name, email, created_at, avatar_url")
-          .eq("id", user.id)
-          .maybeSingle(),
-        getDashboardData(user.id),
-        supabase
-          .from("settlements")
-          .select("id", { count: "exact", head: true })
-          .eq("status", "confirmed")
-          .or(`payer_id.eq.${user.id},receiver_id.eq.${user.id}`)
+      const applyFallbackProfile = async () => {
+        const cached = await getProfileById(user.id, user.id).catch(() => null);
+        if (!isMountedRef.current || requestId !== latestRequestIdRef.current) return null;
+
+        if (cached) {
+          setProfile({
+            full_name: cached.full_name,
+            email: cached.email,
+            created_at: cached.created_at || user.created_at || null,
+            avatar_url: cached.avatar_url
+          });
+          setNewName(cached.full_name);
+          return cached;
+        }
+        if (authProfile) {
+          setProfile({
+            full_name: authProfile.full_name,
+            email: authProfile.email,
+            created_at: user.created_at || null,
+            avatar_url: authProfile.avatar_url
+          });
+          setNewName(authProfile.full_name);
+        }
+        return null;
+      };
+
+      let cachedProfileRow: Awaited<ReturnType<typeof getProfileById>> = null;
+      let hasFreshDashboardCache = false;
+
+      if (!isRefreshing) {
+        const [cachedProfile, cachedDashRes, cachedSettlementsRes] = await Promise.all([
+          getProfileById(user.id, user.id).catch(() => null),
+          getDashboardData(user.id, { allowRemote: false }),
+          getConfirmedSettlementsCountForUser(user.id, { allowRemote: false })
+        ]);
+
+        if (!isMountedRef.current || requestId !== latestRequestIdRef.current) return;
+
+        cachedProfileRow = cachedProfile;
+        if (cachedProfile) {
+          setProfile({
+            full_name: cachedProfile.full_name,
+            email: cachedProfile.email,
+            created_at: cachedProfile.created_at || user.created_at || null,
+            avatar_url: cachedProfile.avatar_url
+          });
+          setNewName(cachedProfile.full_name);
+        } else if (authProfile) {
+          setProfile({
+            full_name: authProfile.full_name,
+            email: authProfile.email,
+            created_at: user.created_at || null,
+            avatar_url: authProfile.avatar_url
+          });
+          setNewName(authProfile.full_name);
+        }
+
+        if (!cachedDashRes.error && cachedDashRes.data) {
+          setDashboard(cachedDashRes.data);
+          setLastSyncedAt(cachedDashRes.lastSyncedAt ?? null);
+          setSettlementsCount(cachedSettlementsRes.count || 0);
+          setLoading(false);
+
+          const syncedMs = cachedDashRes.lastSyncedAt
+            ? new Date(cachedDashRes.lastSyncedAt).getTime()
+            : NaN;
+          hasFreshDashboardCache =
+            Number.isFinite(syncedMs) && Date.now() - syncedMs < PROFILE_CACHE_STALE_MS;
+        } else {
+          setSettlementsCount(cachedSettlementsRes.count || 0);
+        }
+
+        if (!allowRemote) {
+          return;
+        }
+      }
+
+      const needProfileRemote = isRefreshing || !cachedProfileRow || !cachedProfileRow.created_at;
+      const needDashboardRemote = isRefreshing || !hasFreshDashboardCache;
+
+      if (!needProfileRemote && !needDashboardRemote) {
+        return;
+      }
+
+      const profilePromise = needProfileRemote
+        ? supabase
+            .from("profiles")
+            .select("full_name, email, created_at, avatar_url")
+            .eq("id", user.id)
+            .maybeSingle()
+        : Promise.resolve({ data: null, error: null });
+
+      const dashboardPromise = needDashboardRemote
+        ? Promise.all([
+            getDashboardData(user.id, { allowRemote: true }),
+            getConfirmedSettlementsCountForUser(user.id, { allowRemote: true })
+          ])
+        : Promise.resolve(null);
+
+      const [profileRes, dashboardTuple] = await Promise.all([
+        profilePromise,
+        dashboardPromise
       ]);
 
-      if (profileRes.data) {
-        setProfile(profileRes.data);
-        setNewName(profileRes.data.full_name);
+      if (!isMountedRef.current || requestId !== latestRequestIdRef.current) return;
+
+      if (needProfileRemote) {
+        if (profileRes.data) {
+          setProfile(profileRes.data);
+          setNewName(profileRes.data.full_name);
+          markOffline(false);
+          await upsertProfile(user.id, {
+            id: user.id,
+            full_name: profileRes.data.full_name,
+            email: profileRes.data.email,
+            avatar_url: profileRes.data.avatar_url,
+            created_at: profileRes.data.created_at
+          }).catch(() => {});
+        } else {
+          if (profileRes.error && isNetworkError(profileRes.error)) {
+            markOffline(true);
+          }
+          await applyFallbackProfile();
+        }
       }
 
-      if (dashboardRes.data) {
-        setDashboard(dashboardRes.data);
-      }
-
-      if (settlementsRes.count !== null) {
-        setSettlementsCount(settlementsRes.count);
+      if (dashboardTuple) {
+        const [dashboardRes, settlementsRes] = dashboardTuple;
+        if (dashboardRes.data) {
+          setDashboard(dashboardRes.data);
+          setLastSyncedAt(dashboardRes.lastSyncedAt ?? null);
+          if (dashboardRes.source === "remote") {
+            markOffline(false);
+          } else if (dashboardRes.isNetworkError) {
+            markOffline(true);
+          }
+        } else if (dashboardRes.isNetworkError) {
+          markOffline(true);
+        }
+        setSettlementsCount(settlementsRes.count || 0);
       }
     } catch (err) {
+      if (isNetworkError(err)) {
+        markOffline(true);
+      }
       console.error("Error loading profile details:", err);
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (isMountedRef.current && requestId === latestRequestIdRef.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
-  };
+  }, [user, authProfile, allowRemote, markOffline]);
 
-  useEffect(() => {
-    loadProfileData();
-  }, [user]);
+  useFocusEffect(
+    useCallback(() => {
+      void loadProfileData();
+    }, [loadProfileData])
+  );
 
   const onRefresh = () => {
-    loadProfileData(true);
+    void loadProfileData(true);
+  };
+
+  const handleRetryConnection = async () => {
+    setRetrying(true);
+    const ok = await retryAuth();
+    if (ok) {
+      await loadProfileData(true);
+    }
+    setRetrying(false);
+  };
+
+  const showBlockedUnsyncedDialog = (summary: UnsyncedExpenseSummary, customMessage?: string) => {
+    const pendingTotal = summary.pending + summary.syncing;
+    const parts: string[] = [];
+    if (pendingTotal > 0) {
+      parts.push(`${pendingTotal} pending`);
+    }
+    if (summary.failed > 0) {
+      parts.push(`${summary.failed} failed`);
+    }
+    const countsText = parts.length > 0 ? parts.join(" and ") : `${summary.total} unsynced`;
+    const message =
+      customMessage ||
+      `You have ${countsText} offline expense${
+        summary.total === 1 ? "" : "s"
+      } stored on this device. Connect to sync or resolve them in History before logging out.`;
+
+    if (Platform.OS === "web") {
+      if (window.confirm(`${message}\n\nOpen History now?`)) {
+        router.push("/(tabs)/history");
+      }
+      return;
+    }
+
+    Alert.alert("Cannot Log Out Yet", message, [
+      { text: "Cancel", style: "cancel" },
+      {
+        text: "View History",
+        onPress: () => {
+          router.push("/(tabs)/history");
+        }
+      }
+    ]);
   };
 
   const handleLogout = async () => {
-    setLoggingOut(true);
-    const { error } = await logout();
-    setLoggingOut(false);
-
-    if (error) {
-      Alert.alert("Logout failed", error);
+    if (loggingOutRef.current || loggingOut || isLoggingOut) {
       return;
     }
-    router.replace("/login");
+
+    loggingOutRef.current = true;
+    setLoggingOut(true);
+    try {
+      if (user?.id) {
+        try {
+          const summary = await getUnsyncedExpenseSummaryForAccount(user.id);
+          if (!isMountedRef.current) return;
+          if (summary.total > 0) {
+            showBlockedUnsyncedDialog(summary);
+            return;
+          }
+        } catch {
+          if (isMountedRef.current) {
+            Alert.alert(
+              "Unable to Verify Offline Data",
+              "Could not check unsynchronized expenses safely right now. Sign-out was cancelled to protect your local data."
+            );
+          }
+          return;
+        }
+      }
+
+      const result = await logout();
+      if (!isMountedRef.current) return;
+
+      if (result.blocked) {
+        if (result.reason === "unsynced_expenses") {
+          showBlockedUnsyncedDialog(
+            {
+              total: result.unsyncedCount ?? 0,
+              pending: result.pendingCount ?? 0,
+              syncing: 0,
+              failed: result.failedCount ?? 0
+            },
+            result.error ?? undefined
+          );
+          return;
+        }
+        Alert.alert("Cannot Log Out Yet", result.error || "Please wait a moment and try again.");
+        return;
+      }
+
+      if (result.error) {
+        Alert.alert("Logout failed", result.error);
+        return;
+      }
+
+      router.replace("/login");
+    } finally {
+      loggingOutRef.current = false;
+      if (isMountedRef.current) {
+        setLoggingOut(false);
+      }
+    }
   };
 
   const handleUpdateName = async () => {
+    if (isReadOnlyOffline) {
+      Alert.alert("Read-Only Offline Mode", "You are currently offline. Reconnect to update your profile.");
+      return;
+    }
     if (!newName.trim()) {
       Alert.alert("Validation Error", "Please enter a valid display name.");
       return;
@@ -133,7 +392,7 @@ export default function ProfileScreen() {
       Alert.alert("Success", "Profile name updated successfully!");
       setShowEditModal(false);
       await refreshProfile();
-      loadProfileData();
+      await loadProfileData(true);
     } catch (error: any) {
       console.error("Failed to update display name:", error);
       Alert.alert("Update Failed", error.message || "Something went wrong.");
@@ -148,6 +407,10 @@ export default function ProfileScreen() {
   };
 
   const handlePickAvatar = async () => {
+    if (isReadOnlyOffline) {
+      Alert.alert("Read-Only Offline Mode", "You are currently offline. Reconnect to update your photo.");
+      return;
+    }
     if (!user) return;
     setUploading(true);
     const { data: storagePath, error } = await pickAndUploadAvatar(user.id);
@@ -161,11 +424,15 @@ export default function ProfileScreen() {
       // Synchronize auth context so Dashboard header also updates
       await refreshProfile();
       // Re-fetch profile to confirm the saved state from the database
-      await loadProfileData();
+      await loadProfileData(true);
     }
   };
 
   const handleRemoveAvatar = () => {
+    if (isReadOnlyOffline) {
+      Alert.alert("Read-Only Offline Mode", "You are currently offline. Reconnect to remove your photo.");
+      return;
+    }
     if (!user) return;
 
     Alert.alert(
@@ -189,7 +456,7 @@ export default function ProfileScreen() {
             } else {
               setProfile(prev => prev ? { ...prev, avatar_url: null } : null);
               await refreshProfile();
-              loadProfileData();
+              await loadProfileData(true);
             }
           }
         }
@@ -250,6 +517,18 @@ export default function ProfileScreen() {
             />
           </Pressable>
         </View>
+
+        {isReadOnlyOffline ? (
+          <OfflineBanner
+            message={
+              isSessionExpiredOffline
+                ? `Offline – showing saved data (read-only)${lastSyncedAt ? ` · Last synced ${formatLastSynced(lastSyncedAt)}` : ""}`
+                : `Offline – showing saved data${lastSyncedAt ? ` · Last synced ${formatLastSynced(lastSyncedAt)}` : ""}`
+            }
+            onRetry={handleRetryConnection}
+            retrying={retrying}
+          />
+        ) : null}
 
         {/* Profile Card Hero */}
         <View style={styles.heroCard}>
@@ -353,9 +632,10 @@ export default function ProfileScreen() {
 
         {/* Logout Section */}
         <CustomButton
+          disabled={loggingOut || isLoggingOut}
           onPress={handleLogout}
           style={styles.logoutButton}
-          title={loggingOut ? "Logging Out..." : "Log Out"}
+          title={loggingOut || isLoggingOut ? "Logging Out..." : "Log Out"}
           variant="danger"
         />
       </ScrollView>

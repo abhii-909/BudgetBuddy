@@ -4,6 +4,7 @@ import { Stack } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { AuthProvider } from "../src/contexts/AuthContext";
 import { ThemeProvider } from "../src/contexts/ThemeContext";
+import { initDatabase } from "../src/db";
 import { useAuth } from "../src/hooks/useAuth";
 import { useTheme } from "../src/hooks/useTheme";
 
@@ -75,6 +76,10 @@ function AppStack() {
 }
 
 export default function RootLayout() {
+  useEffect(() => {
+    void initDatabase();
+  }, []);
+
   return (
     <ThemeProvider>
       <AuthProvider>

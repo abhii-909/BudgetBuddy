@@ -6,6 +6,67 @@ import { supabase } from "../lib/supabase";
  * Service to manage picking, optimizing, and uploading profile avatars
  */
 
+const AVATAR_SIGNED_URL_EXPIRY_SECONDS = 60 * 60;
+const AVATAR_URL_CACHE_TTL_MS = 45 * 60 * 1000;
+
+type CachedSignedUrlEntry = {
+  url: string;
+  expiresAt: number;
+};
+
+const signedUrlCache = new Map<string, CachedSignedUrlEntry>();
+const inFlightSignedUrlRequests = new Map<string, Promise<string | null>>();
+
+function normalizeStoragePath(storagePath: string | null | undefined): string | null {
+  if (!storagePath) return null;
+  const cleanPath = storagePath.split("?")[0].trim();
+  return cleanPath || null;
+}
+
+/**
+ * Synchronously returns a cached signed URL if present and within its 45-minute TTL.
+ */
+export function getCachedAvatarSignedUrl(
+  storagePath: string | null | undefined,
+  now = Date.now()
+): string | null {
+  const cleanPath = normalizeStoragePath(storagePath);
+  if (!cleanPath) return null;
+
+  const cached = signedUrlCache.get(cleanPath);
+  if (!cached) return null;
+
+  if (cached.expiresAt <= now) {
+    signedUrlCache.delete(cleanPath);
+    return null;
+  }
+
+  return cached.url;
+}
+
+/**
+ * Invalidates cached signed URLs for a specific storage path or all paths of a user.
+ */
+export function invalidateAvatarSignedUrlCache(storagePath?: string | null): void {
+  const cleanPath = normalizeStoragePath(storagePath);
+  if (!cleanPath) return;
+  signedUrlCache.delete(cleanPath);
+}
+
+export function invalidateUserAvatarSignedUrlCache(userId: string): void {
+  const prefix = `${userId}/`;
+  for (const key of Array.from(signedUrlCache.keys())) {
+    if (key.startsWith(prefix)) {
+      signedUrlCache.delete(key);
+    }
+  }
+}
+
+export function clearAvatarSignedUrlCache(): void {
+  signedUrlCache.clear();
+  inFlightSignedUrlRequests.clear();
+}
+
 /**
  * Picks an image from the user's library, resizes to 512x512, compresses to 80%,
  * normalizes to JPEG, uploads to storage under `avatars/{userId}/avatar.jpg`,
@@ -138,7 +199,10 @@ export async function pickAndUploadAvatar(userId: string): Promise<{ data: strin
 
     console.log("[AvatarService] ✅ Profile updated:", updatedProfile);
 
-    // Return the clean storage path — callers use getAvatarPublicUrl() to display it
+    // Invalidate any previously cached signed URLs for this user after upload
+    invalidateUserAvatarSignedUrlCache(verifiedUserId);
+
+    // Return the clean storage path — callers use getAvatarSignedUrl() to display it
     return { data: storagePath, error: null };
   } catch (err: any) {
     console.error("[AvatarService] Unexpected error:", err);
@@ -156,23 +220,56 @@ export async function pickAndUploadAvatar(userId: string): Promise<{ data: strin
  * The signed URL itself is unique per call so no extra cache-buster is needed.
  */
 export async function getAvatarSignedUrl(
-  storagePath: string | null | undefined
+  storagePath: string | null | undefined,
+  options?: { allowNetwork?: boolean }
 ): Promise<string | null> {
-  if (!storagePath) return null;
+  const cleanPath = normalizeStoragePath(storagePath);
+  if (!cleanPath) return null;
 
-  // Strip any legacy ?v=... that may have been persisted in older DB rows
-  const cleanPath = storagePath.split("?")[0];
+  const cachedUrl = getCachedAvatarSignedUrl(cleanPath);
+  if (cachedUrl) {
+    return cachedUrl;
+  }
 
-  const { data, error } = await supabase.storage
-    .from("avatars")
-    .createSignedUrl(cleanPath, 60 * 60); // 1-hour expiry
-
-  if (error || !data?.signedUrl) {
-    console.error("[AvatarService] createSignedUrl failed:", error?.message);
+  if (options?.allowNetwork === false) {
     return null;
   }
 
-  return data.signedUrl;
+  const existingRequest = inFlightSignedUrlRequests.get(cleanPath);
+  if (existingRequest) {
+    return existingRequest;
+  }
+
+  const requestPromise = (async () => {
+    try {
+      const { data, error } = await supabase.storage
+        .from("avatars")
+        .createSignedUrl(cleanPath, AVATAR_SIGNED_URL_EXPIRY_SECONDS);
+
+      if (error || !data?.signedUrl) {
+        if (__DEV__) {
+          console.error("[AvatarService] createSignedUrl failed:", error?.message);
+        }
+        return null;
+      }
+
+      signedUrlCache.set(cleanPath, {
+        url: data.signedUrl,
+        expiresAt: Date.now() + AVATAR_URL_CACHE_TTL_MS
+      });
+      return data.signedUrl;
+    } catch (err: any) {
+      if (__DEV__) {
+        console.error("[AvatarService] createSignedUrl unexpected error:", err?.message || err);
+      }
+      return null;
+    } finally {
+      inFlightSignedUrlRequests.delete(cleanPath);
+    }
+  })();
+
+  inFlightSignedUrlRequests.set(cleanPath, requestPromise);
+  return requestPromise;
 }
 
 /**
@@ -228,7 +325,12 @@ export async function deleteAvatar(userId: string): Promise<{ success: boolean; 
       return { success: false, error: `Failed to clear profile URL: ${dbError.message}` };
     }
 
-    console.log("[AvatarService] ✅ Avatar deleted successfully for:", verifiedUserId);
+    // 3. Invalidate cached signed URLs for this user
+    invalidateUserAvatarSignedUrlCache(verifiedUserId);
+
+    if (__DEV__) {
+      console.log("[AvatarService] ✅ Avatar deleted successfully for:", verifiedUserId);
+    }
     return { success: true, error: null };
   } catch (err: any) {
     console.error("[AvatarService] Delete error:", err);

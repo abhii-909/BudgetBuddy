@@ -126,8 +126,13 @@ export const getUserNotifications = async (
  * Fetches unread notifications count for a user.
  */
 export const getUnreadNotificationsCount = async (
-  userId: string
+  userId: string,
+  options?: { allowRemote?: boolean }
 ): Promise<{ count: number; error: string | null }> => {
+  if (options?.allowRemote === false) {
+    return { count: 0, error: null };
+  }
+
   try {
     const { count, error } = await supabase
       .from("notifications")

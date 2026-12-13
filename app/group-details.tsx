@@ -1,10 +1,11 @@
 import { Ionicons } from "@expo/vector-icons";
 import { router, useFocusEffect, useLocalSearchParams } from "expo-router";
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
   Modal,
+  Platform,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -19,6 +20,8 @@ import { UserSearch } from "../components/UserSearch";
 import { CustomButton } from "../components/CustomButton";
 import { EmptyState } from "../components/EmptyState";
 import { Avatar } from "../components/Avatar";
+import { OfflineBanner, OfflineStateCard } from "../components/OfflineNotice";
+import { SyncStatusBadge } from "../components/SyncStatusBadge";
 import { useAuth } from "../src/hooks/useAuth";
 import { useTheme } from "../src/hooks/useTheme";
 import { ColorTheme } from "../src/constants/theme";
@@ -32,9 +35,24 @@ import {
   type MemberProfile,
   type SearchedUser
 } from "../src/services/groupService";
-import { getGroupExpenses, type ExpenseWithPayer } from "../src/services/expenseService";
-import { formatCurrency } from "../src/utils/format";
 import {
+  getExpenseByIdOrLocalId,
+  isLocalPendingId,
+  isUnsyncedExpenseStatus
+} from "../src/db";
+import { getGroupExpenses, type ExpenseWithPayer } from "../src/services/expenseService";
+import {
+  subscribeToSyncEvents,
+  syncExpenseById
+} from "../src/services/syncService";
+import {
+  formatUserSyncError,
+  getManualRetryFeedback,
+  validateManualRetryEligibility
+} from "../src/utils/syncErrorFormat";
+import { formatCurrency, formatLastSynced } from "../src/utils/format";
+import {
+  getGroupCalculationData,
   getGroupSplits,
   getGroupSettlements,
   calculateGroupBalances,
@@ -51,7 +69,17 @@ export default function GroupDetailsScreen() {
   const colors = theme; // alias for backward compatibility
   const styles = getStyles(colors);
   const { id, initialTab } = useLocalSearchParams<{ id: string; initialTab?: string }>();
-  const { user: currentUser } = useAuth();
+  const {
+    user: currentUser,
+    session,
+    isOffline,
+    isLoggingOut,
+    isSessionExpiredOffline,
+    isReadOnlyOffline,
+    canCreateOfflineExpense,
+    retryAuth,
+    markOffline
+  } = useAuth();
   
   const [allExpensesCalc, setAllExpensesCalc] = useState<{ id: string; amount: number; paid_by: string }[]>([]);
   
@@ -75,19 +103,53 @@ export default function GroupDetailsScreen() {
 
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [retrying, setRetrying] = useState(false);
   const [showMenu, setShowMenu] = useState(false);
+  const [dataSource, setDataSource] = useState<"remote" | "cache" | null>(null);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [offlineEmptyError, setOfflineEmptyError] = useState<string | null>(null);
 
   // Pagination States
   const [expensesHasMore, setExpensesHasMore] = useState(true);
   const [loadingMoreExpenses, setLoadingMoreExpenses] = useState(false);
   const [settlementsHasMore, setSettlementsHasMore] = useState(true);
   const [loadingMoreSettlements, setLoadingMoreSettlements] = useState(false);
+  const [retryingExpenseIds, setRetryingExpenseIds] = useState<Record<string, boolean>>({});
+
+  const isMountedRef = useRef(true);
+  const latestLoadRequestIdRef = useRef(0);
+  const latestBalanceRefreshIdRef = useRef(0);
+  const accountIdRef = useRef<string | undefined>(undefined);
+  const hasGroupRef = useRef(false);
+  const membersRef = useRef<MemberProfile[]>([]);
+  const retryingIdsRef = useRef<Set<string>>(new Set());
+
+  const allowRemote = Boolean(session);
+  const accountId = currentUser?.id;
+  accountIdRef.current = accountId;
+  hasGroupRef.current = Boolean(group);
+  membersRef.current = members;
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const showNotice = (title: string, message: string) => {
+    if (Platform.OS === "web") {
+      window.alert(`${title}\n\n${message}`);
+      return;
+    }
+    Alert.alert(title, message);
+  };
 
   const loadMoreExpenses = async () => {
     if (loadingMoreExpenses || !expensesHasMore || !id) return;
     setLoadingMoreExpenses(true);
     const nextOffset = expenses.length;
-    const res = await getGroupExpenses(id, 20, nextOffset);
+    const res = await getGroupExpenses(id, 20, nextOffset, { allowRemote, accountId });
     if (res.data) {
       setExpenses((prev) => [...prev, ...(res.data || [])]);
       setExpensesHasMore(res.hasMore ?? false);
@@ -99,7 +161,7 @@ export default function GroupDetailsScreen() {
     if (loadingMoreSettlements || !settlementsHasMore || !id) return;
     setLoadingMoreSettlements(true);
     const nextOffset = settlementsList.length;
-    const res = await getGroupSettlements(id, 20, nextOffset);
+    const res = await getGroupSettlements(id, 20, nextOffset, { allowRemote, accountId });
     if (res.data) {
       setSettlementsList((prev) => [...prev, ...(res.data || [])]);
       setSettlementsHasMore(res.hasMore ?? false);
@@ -121,46 +183,66 @@ export default function GroupDetailsScreen() {
 
   const loadData = async (isRefreshing = false) => {
     if (!id) return;
+    const requestId = ++latestLoadRequestIdRef.current;
+    const requestAccountId = accountId;
+
     if (isRefreshing) {
       setRefreshing(true);
-    } else {
+    } else if (!hasGroupRef.current) {
       setLoading(true);
     }
 
     setExpensesHasMore(true);
     setSettlementsHasMore(true);
 
+    const cacheOpts = { allowRemote, accountId: requestAccountId };
+
+    // Load group details first so group FK exists before child caches run
+    const groupRes = await getGroupDetails(id, cacheOpts);
+
     const [
-      groupRes,
       membersRes,
       expensesRes,
       splitsRes,
       settlementsRes,
-      allExpensesCalcRes,
-      allSettlementsCalcRes
+      calcDataRes
     ] = await Promise.all([
-      getGroupDetails(id),
-      getGroupMembers(id),
-      getGroupExpenses(id, 20, 0),
-      getGroupSplits(id),
-      getGroupSettlements(id, 20, 0),
-      supabase
-        .from("expenses")
-        .select("id, amount, paid_by")
-        .eq("group_id", id),
-      supabase
-        .from("settlements")
-        .select("id, payer_id, receiver_id, amount, status")
-        .eq("group_id", id)
+      getGroupMembers(id, cacheOpts),
+      getGroupExpenses(id, 20, 0, cacheOpts),
+      getGroupSplits(id, cacheOpts),
+      getGroupSettlements(id, 20, 0, cacheOpts),
+      getGroupCalculationData(id, cacheOpts)
     ]);
+
+    if (
+      !isMountedRef.current ||
+      requestId !== latestLoadRequestIdRef.current ||
+      accountIdRef.current !== requestAccountId
+    ) {
+      return;
+    }
 
     setLoading(false);
     setRefreshing(false);
 
-    if (groupRes.error) {
-      Alert.alert("Error", groupRes.error);
-    } else {
-      setGroup(groupRes.data);
+    if (groupRes.error || !groupRes.data) {
+      if (groupRes.isNetworkError) {
+        markOffline(true);
+        setOfflineEmptyError(groupRes.error || "Group details are not saved offline yet.");
+      } else {
+        Alert.alert("Error", groupRes.error || "Failed to load group details.");
+      }
+      return;
+    }
+
+    setOfflineEmptyError(null);
+    setGroup(groupRes.data);
+    setDataSource(groupRes.source ?? null);
+    setLastSyncedAt(groupRes.lastSyncedAt ?? null);
+    if (groupRes.source === "remote") {
+      markOffline(false);
+    } else if (groupRes.isNetworkError) {
+      markOffline(true);
     }
 
     let loadedMembers: MemberProfile[] = [];
@@ -196,10 +278,10 @@ export default function GroupDetailsScreen() {
       setSettlementsHasMore(settlementsRes.hasMore ?? false);
     }
 
-    const calcExpenses = allExpensesCalcRes.data || [];
+    const calcExpenses = calcDataRes.expenses || [];
     setAllExpensesCalc(calcExpenses);
 
-    const calcSettlements = allSettlementsCalcRes.data || [];
+    const calcSettlements = calcDataRes.settlements || [];
 
     if (loadedMembers.length > 0) {
       const { balances: computedBalances, summaries: computedSummaries } = calculateGroupBalances(
@@ -213,17 +295,231 @@ export default function GroupDetailsScreen() {
     }
   };
 
-  useFocusEffect(
-    useCallback(() => {
-      loadData();
-    }, [id])
+  const reconcileExpenseInPlaceAndRefreshBalances = useCallback(
+    async (
+      targetAccountId: string,
+      lookupId: string,
+      oldLocalId?: string,
+      refreshBalances = true
+    ) => {
+      if (!id || !isMountedRef.current || accountIdRef.current !== targetAccountId) {
+        return;
+      }
+
+      const balanceReqId = ++latestBalanceRefreshIdRef.current;
+
+      const updatedRow = await getExpenseByIdOrLocalId(targetAccountId, lookupId).catch(() => null);
+      if (
+        !isMountedRef.current ||
+        accountIdRef.current !== targetAccountId ||
+        balanceReqId !== latestBalanceRefreshIdRef.current
+      ) {
+        return;
+      }
+
+      if (updatedRow && updatedRow.group_id !== id) {
+        return;
+      }
+
+      if (updatedRow) {
+        setExpenses((prev) =>
+          prev.map((item) => {
+            const matches =
+              item.id === updatedRow.id ||
+              (oldLocalId ? item.id === oldLocalId : false) ||
+              (updatedRow.local_id ? item.id === updatedRow.local_id : false);
+            if (!matches) return item;
+            return {
+              ...item,
+              id: updatedRow.id,
+              title: updatedRow.title,
+              amount: updatedRow.amount,
+              notes: updatedRow.notes,
+              created_at: updatedRow.created_at,
+              sync_status: updatedRow.sync_status,
+              sync_error: updatedRow.sync_error
+            };
+          })
+        );
+      }
+
+      if (!refreshBalances) {
+        return;
+      }
+
+      const cacheOpts = { allowRemote: false, accountId: targetAccountId };
+      const [splitsRes, calcDataRes] = await Promise.all([
+        getGroupSplits(id, cacheOpts),
+        getGroupCalculationData(id, cacheOpts)
+      ]);
+
+      if (
+        !isMountedRef.current ||
+        accountIdRef.current !== targetAccountId ||
+        balanceReqId !== latestBalanceRefreshIdRef.current
+      ) {
+        return;
+      }
+
+      const calcExpenses = calcDataRes.expenses || [];
+      setAllExpensesCalc(calcExpenses);
+      const calcSettlements = calcDataRes.settlements || [];
+      const loadedSplits = splitsRes.data || [];
+      const currentMembers = membersRef.current;
+
+      if (currentMembers.length > 0 && !splitsRes.error && !calcDataRes.error) {
+        const { balances: computedBalances, summaries: computedSummaries } = calculateGroupBalances(
+          currentMembers,
+          calcExpenses.map((e) => ({ id: e.id, amount: e.amount, paid_by: e.paid_by })),
+          loadedSplits,
+          calcSettlements as any
+        );
+        setBalances(computedBalances);
+        setSummaries(computedSummaries);
+      }
+    },
+    [id]
   );
 
+  useFocusEffect(
+    useCallback(() => {
+      void loadData();
+    }, [id, allowRemote, accountId])
+  );
+
+  useEffect(() => {
+    if (!accountId || !id) return;
+
+    return subscribeToSyncEvents((event) => {
+      if (
+        !isMountedRef.current ||
+        accountIdRef.current !== accountId ||
+        event.accountId !== accountId
+      ) {
+        return;
+      }
+
+      if (event.type === "item_syncing" && event.localExpenseId) {
+        setExpenses((prev) =>
+          prev.map((item) =>
+            item.id === event.localExpenseId
+              ? { ...item, sync_status: "syncing", sync_error: null }
+              : item
+          )
+        );
+        return;
+      }
+
+      if (
+        (event.type === "item_synced" ||
+          event.type === "item_failed" ||
+          event.type === "item_requeued") &&
+        (event.serverExpenseId || event.localExpenseId)
+      ) {
+        const lookupId = event.serverExpenseId || event.localExpenseId!;
+        void reconcileExpenseInPlaceAndRefreshBalances(
+          accountId,
+          lookupId,
+          event.localExpenseId,
+          event.type !== "item_failed"
+        );
+      }
+    });
+  }, [accountId, id, reconcileExpenseInPlaceAndRefreshBalances]);
+
   const onRefresh = () => {
-    loadData(true);
+    void loadData(true);
+  };
+
+  const handleRetryConnection = async () => {
+    setRetrying(true);
+    const ok = await retryAuth();
+    if (!isMountedRef.current) return;
+    if (ok) {
+      await loadData(true);
+    }
+    if (isMountedRef.current) {
+      setRetrying(false);
+    }
+  };
+
+  const handleRetryGroupExpense = async (expense: ExpenseWithPayer) => {
+    if (!accountId || retryingIdsRef.current.has(expense.id)) {
+      return;
+    }
+
+    const eligibility = validateManualRetryEligibility({
+      accountId,
+      paidBy: expense.paid_by,
+      syncStatus: expense.sync_status,
+      isLoggingOut,
+      isSessionExpiredOffline,
+      isOffline
+    });
+
+    if (!eligibility.allowed) {
+      showNotice(eligibility.title, eligibility.message);
+      return;
+    }
+
+    retryingIdsRef.current.add(expense.id);
+    setRetryingExpenseIds((prev) => ({ ...prev, [expense.id]: true }));
+    try {
+      const result = await syncExpenseById(accountId, expense.id, { allowFailedRetry: true });
+      if (!isMountedRef.current || accountIdRef.current !== accountId) {
+        return;
+      }
+
+      const feedback = getManualRetryFeedback(result);
+      if (feedback.needsRefreshFromCache) {
+        const resolvedServerId = result.results?.[0]?.serverExpenseId;
+        await reconcileExpenseInPlaceAndRefreshBalances(
+          accountId,
+          resolvedServerId || expense.id,
+          expense.id,
+          true
+        );
+      }
+      if (!isMountedRef.current || accountIdRef.current !== accountId) {
+        return;
+      }
+
+      if (feedback.title && feedback.message) {
+        showNotice(feedback.title, feedback.message);
+      }
+    } catch (err: any) {
+      if (!isMountedRef.current || accountIdRef.current !== accountId) {
+        return;
+      }
+      const feedback = getManualRetryFeedback(null, err?.message || "Sync retry failed.");
+      await reconcileExpenseInPlaceAndRefreshBalances(accountId, expense.id, expense.id, false);
+      if (isMountedRef.current && feedback.title && feedback.message) {
+        showNotice(feedback.title, feedback.message);
+      }
+    } finally {
+      retryingIdsRef.current.delete(expense.id);
+      if (isMountedRef.current) {
+        setRetryingExpenseIds((prev) => {
+          if (!prev[expense.id]) return prev;
+          const next = { ...prev };
+          delete next[expense.id];
+          return next;
+        });
+      }
+    }
+  };
+
+  const guardReadOnlyOffline = (actionName: string): boolean => {
+    if (!isReadOnlyOffline) return false;
+    Alert.alert(
+      "Read-Only Offline Mode",
+      `You are currently offline${isSessionExpiredOffline ? " with an expired session" : ""}. Reconnect to ${actionName}.`
+    );
+    return true;
   };
 
   const handleAddMember = async (selectedUser: SearchedUser) => {
+    if (guardReadOnlyOffline("add members")) return;
     if (!id || !currentUser) return;
 
     // 1. Prevent users from adding themselves
@@ -243,6 +539,7 @@ export default function GroupDetailsScreen() {
   };
 
   const handleDeleteGroup = async () => {
+    if (guardReadOnlyOffline("delete this group")) return;
     if (!id) return;
     Alert.alert(
       "Delete Group",
@@ -269,6 +566,7 @@ export default function GroupDetailsScreen() {
   };
 
   const handleLeaveGroup = async () => {
+    if (guardReadOnlyOffline("leave this group")) return;
     if (!id || !currentUser?.id) return;
     Alert.alert(
       "Leave Group",
@@ -299,6 +597,7 @@ export default function GroupDetailsScreen() {
   };
 
   const handleSaveSettlement = async () => {
+    if (guardReadOnlyOffline("record settlements")) return;
     if (!id) return;
     if (selectedDebtIndex === null) {
       Alert.alert("Validation Error", "Please select an active debt pairing.");
@@ -349,6 +648,7 @@ export default function GroupDetailsScreen() {
   );
 
   const handleConfirmSettlement = async (settlement: SettlementWithProfiles) => {
+    if (guardReadOnlyOffline("confirm settlements")) return;
     if (!currentUser) return;
     if (settlement.status !== "pending") {
       Alert.alert("Error", "This settlement has already been processed.");
@@ -380,10 +680,8 @@ export default function GroupDetailsScreen() {
   };
 
   const handleRejectSettlement = async (settlement: SettlementWithProfiles) => {
-    if (settlement.status !== "pending") {
-      Alert.alert("Error", "This settlement has already been processed.");
-      return;
-    }
+    if (guardReadOnlyOffline("reject settlements")) return;
+    if (!currentUser) return;
 
     Alert.alert(
       "Reject Settlement",
@@ -524,6 +822,24 @@ export default function GroupDetailsScreen() {
           </View>
         </View>
 
+        {(() => {
+          const syncText = lastSyncedAt ? ` · Last synced ${formatLastSynced(lastSyncedAt)}` : "";
+          const bannerMsg = isSessionExpiredOffline
+            ? `Offline – showing saved data (read-only)${syncText}`
+            : dataSource === "cache" && isOffline
+              ? `Refresh failed – showing saved data${syncText}`
+              : isOffline
+                ? `Offline – showing saved data${syncText}`
+                : null;
+          return bannerMsg ? (
+            <OfflineBanner
+              message={bannerMsg}
+              onRetry={handleRetryConnection}
+              retrying={retrying}
+            />
+          ) : null;
+        })()}
+
         {group ? (
           <>
             {/* Unified Group Details Hero Premium Card */}
@@ -547,7 +863,7 @@ export default function GroupDetailsScreen() {
             </View>
 
             {/* Reusable User Search */}
-            {activeTab === "expenses" && (
+            {activeTab === "expenses" && !isReadOnlyOffline && (
               <UserSearch
                 excludeUserIds={memberIds}
                 onSelectUser={handleAddMember}
@@ -588,7 +904,7 @@ export default function GroupDetailsScreen() {
                  {/* Expenses List Section */}
                 <View style={styles.sectionHeader}>
                   <Text style={styles.sectionTitle}>Expenses</Text>
-                  {expenses.length > 0 && (
+                  {expenses.length > 0 && canCreateOfflineExpense && (
                     <Pressable
                       onPress={() => router.push({ pathname: "/(tabs)/add-expense", params: { groupId: group.id } })}
                       style={({ pressed }) => [styles.addExpenseLinkButton, pressed && styles.buttonPressed]}
@@ -601,8 +917,12 @@ export default function GroupDetailsScreen() {
                 <View style={styles.expensesContainer}>
                   {expenses.length === 0 ? (
                     <EmptyState
-                      actionText="Add Expense"
-                      description="Add group expenses to start splitting them with members."
+                      actionText={canCreateOfflineExpense ? "Add Expense" : undefined}
+                      description={
+                        !canCreateOfflineExpense
+                          ? "No cached expenses saved for this group."
+                          : "Add group expenses to start splitting them with members."
+                      }
                       icon="🧾"
                       onActionPress={() =>
                         router.push({ pathname: "/(tabs)/add-expense", params: { groupId: group.id } })
@@ -618,6 +938,11 @@ export default function GroupDetailsScreen() {
                         day: "numeric"
                       });
 
+                      const isCreator = Boolean(currentUser?.id && expense.paid_by === currentUser.id);
+                      const isRowFailed = expense.sync_status === "failed";
+                      const canRetryRow = isCreator && isRowFailed && isLocalPendingId(expense.id);
+                      const isRowRetrying = Boolean(retryingExpenseIds[expense.id]);
+
                       return (
                         <Pressable
                           key={expense.id}
@@ -632,23 +957,65 @@ export default function GroupDetailsScreen() {
                             pressed && styles.buttonPressed
                           ]}
                         >
-                          <View style={styles.expenseLeft}>
-                            <View style={styles.expenseIconBox}>
-                              <Text style={styles.expenseIcon}>🧾</Text>
+                          <View style={styles.expenseCardBody}>
+                            <View style={styles.expenseMainRow}>
+                              <View style={styles.expenseLeft}>
+                                <View style={styles.expenseIconBox}>
+                                  <Text style={styles.expenseIcon}>🧾</Text>
+                                </View>
+                                <View style={styles.expenseDetails}>
+                                  <View style={styles.expenseTitleRow}>
+                                    <Text style={styles.expenseTitle}>{expense.title}</Text>
+                                    {isUnsyncedExpenseStatus(expense.sync_status) ? (
+                                      <SyncStatusBadge size="compact" status={expense.sync_status} />
+                                    ) : null}
+                                  </View>
+                                  <Text style={styles.expenseMeta}>
+                                    Paid by <Text style={styles.boldText}>{payerName}</Text> • {formattedExpenseDate}
+                                  </Text>
+                                  {expense.notes ? (
+                                    <Text style={styles.expenseNotes}>{expense.notes}</Text>
+                                  ) : null}
+                                </View>
+                              </View>
+                              <View style={styles.expenseRight}>
+                                <Text style={styles.expenseAmount}>{formattedAmount}</Text>
+                                <Ionicons name="chevron-forward" size={16} color={colors.textMuted} />
+                              </View>
                             </View>
-                            <View style={styles.expenseDetails}>
-                              <Text style={styles.expenseTitle}>{expense.title}</Text>
-                              <Text style={styles.expenseMeta}>
-                                Paid by <Text style={styles.boldText}>{payerName}</Text> • {formattedExpenseDate}
-                              </Text>
-                              {expense.notes ? (
-                                <Text style={styles.expenseNotes}>{expense.notes}</Text>
-                              ) : null}
-                            </View>
-                          </View>
-                          <View style={styles.expenseRight}>
-                            <Text style={styles.expenseAmount}>{formattedAmount}</Text>
-                            <Ionicons name="chevron-forward" size={16} color={colors.textMuted} />
+
+                            {isRowFailed ? (
+                              <View style={styles.expenseFailedFooter}>
+                                <Text style={styles.expenseSyncErrorText} numberOfLines={2}>
+                                  {formatUserSyncError(expense.sync_error)}
+                                </Text>
+                                {canRetryRow ? (
+                                  <Pressable
+                                    disabled={isRowRetrying || isLoggingOut}
+                                    onPress={(e: any) => {
+                                      e?.stopPropagation?.();
+                                      void handleRetryGroupExpense(expense);
+                                    }}
+                                    style={({ pressed }) => [
+                                      styles.expenseRetryBtn,
+                                      (isRowRetrying || isLoggingOut) && styles.expenseRetryBtnDisabled,
+                                      pressed && !isRowRetrying && !isLoggingOut && styles.buttonPressed
+                                    ]}
+                                  >
+                                    {isRowRetrying ? (
+                                      <ActivityIndicator
+                                        color={colors.white}
+                                        size="small"
+                                        style={styles.expenseRetrySpinner}
+                                      />
+                                    ) : null}
+                                    <Text style={styles.expenseRetryBtnText}>
+                                      {isRowRetrying ? "Retrying..." : "Retry"}
+                                    </Text>
+                                  </Pressable>
+                                ) : null}
+                              </View>
+                            ) : null}
                           </View>
                         </Pressable>
                       );
@@ -666,35 +1033,45 @@ export default function GroupDetailsScreen() {
                 {/* Pending Approvals Dashboard */}
                 {renderPendingApprovals()}
 
+                {expenses.some((e) => isUnsyncedExpenseStatus(e.sync_status)) ? (
+                  <View style={styles.pendingBalancesNotice}>
+                    <Text style={styles.pendingBalancesNoticeText}>
+                      Includes unsynced offline expenses stored on this device.
+                    </Text>
+                  </View>
+                ) : null}
+
                 {/* Balances Section */}
                 <View style={styles.sectionHeader}>
                   <Text style={styles.sectionTitle}>Who Owes Whom</Text>
-                  <Pressable
-                    disabled={summaries.length === 0}
-                    onPress={() => {
-                      if (summaries.length > 0) {
-                        setSelectedDebtIndex(0);
-                        setSettleAmount(summaries[0].amount.toString());
-                      } else {
-                        setSelectedDebtIndex(null);
-                        setSettleAmount("");
-                      }
-                      setSettleNotes("");
-                      setShowSettleModal(true);
-                    }}
-                    style={({ pressed }) => [
-                      styles.addExpenseLinkButton,
-                      summaries.length === 0 && styles.disabledButton,
-                      pressed && summaries.length > 0 && styles.buttonPressed
-                    ]}
-                  >
-                    <Text style={[
-                      styles.addExpenseLinkText,
-                      summaries.length === 0 && styles.disabledButtonText
-                    ]}>
-                      Record Settlement
-                    </Text>
-                  </Pressable>
+                  {!isReadOnlyOffline ? (
+                    <Pressable
+                      disabled={summaries.length === 0}
+                      onPress={() => {
+                        if (summaries.length > 0) {
+                          setSelectedDebtIndex(0);
+                          setSettleAmount(summaries[0].amount.toString());
+                        } else {
+                          setSelectedDebtIndex(null);
+                          setSettleAmount("");
+                        }
+                        setSettleNotes("");
+                        setShowSettleModal(true);
+                      }}
+                      style={({ pressed }) => [
+                        styles.addExpenseLinkButton,
+                        summaries.length === 0 && styles.disabledButton,
+                        pressed && summaries.length > 0 && styles.buttonPressed
+                      ]}
+                    >
+                      <Text style={[
+                        styles.addExpenseLinkText,
+                        summaries.length === 0 && styles.disabledButtonText
+                      ]}>
+                        Record Settlement
+                      </Text>
+                    </Pressable>
+                  ) : null}
                 </View>
 
                 <View style={styles.debtsContainer}>
@@ -925,6 +1302,14 @@ export default function GroupDetailsScreen() {
               </>
             )}
           </>
+        ) : offlineEmptyError ? (
+          <OfflineStateCard
+            message={offlineEmptyError}
+            onRetry={handleRetryConnection}
+            retrying={retrying}
+            retryLabel="Retry"
+            title="No Saved Information Available"
+          />
         ) : (
           <View style={styles.emptyContainer}>
             <Text style={styles.emptyText}>Failed to load group details.</Text>
@@ -1272,9 +1657,6 @@ const getStyles = (colors: ColorTheme) => StyleSheet.create({
     borderRadius: 24,
     padding: 18,
     marginBottom: 12,
-    flexDirection: "row",
-    justifyContent: "space-between",
-    alignItems: "center",
     borderWidth: 1,
     borderColor: colors.border,
     shadowColor: colors.shadow,
@@ -1282,6 +1664,14 @@ const getStyles = (colors: ColorTheme) => StyleSheet.create({
     shadowOpacity: 0.04,
     shadowRadius: 18,
     elevation: 2
+  },
+  expenseCardBody: {
+    width: "100%"
+  },
+  expenseMainRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center"
   },
   expenseLeft: {
     flexDirection: "row",
@@ -1304,11 +1694,66 @@ const getStyles = (colors: ColorTheme) => StyleSheet.create({
   expenseDetails: {
     flex: 1
   },
+  expenseTitleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    marginBottom: 3
+  },
   expenseTitle: {
     color: colors.text,
     fontSize: 15,
     fontWeight: "800",
-    marginBottom: 3
+    flexShrink: 1
+  },
+  expenseFailedFooter: {
+    marginTop: 10,
+    paddingTop: 10,
+    borderTopWidth: 1,
+    borderTopColor: colors.divider,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10
+  },
+  expenseSyncErrorText: {
+    flex: 1,
+    color: colors.danger,
+    fontSize: 12,
+    fontWeight: "600",
+    lineHeight: 16
+  },
+  expenseRetryBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: colors.danger,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 6
+  },
+  expenseRetryBtnDisabled: {
+    opacity: 0.6
+  },
+  expenseRetrySpinner: {
+    marginRight: 6,
+    transform: [{ scale: 0.7 }]
+  },
+  expenseRetryBtnText: {
+    color: colors.white,
+    fontSize: 12,
+    fontWeight: "800"
+  },
+  pendingBalancesNotice: {
+    backgroundColor: colors.warningSoft,
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    marginBottom: 14
+  },
+  pendingBalancesNoticeText: {
+    color: colors.warning,
+    fontSize: 12,
+    fontWeight: "700"
   },
   expenseMeta: {
     color: colors.textMuted,
